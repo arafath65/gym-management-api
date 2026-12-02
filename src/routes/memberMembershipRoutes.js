@@ -67,10 +67,25 @@ const requireAnyGymPermission = (...requiredPermissions) =>
   };
 
 const requireCardPaymentPermission = (req, res, next) => {
-  const method = String(req.body?.payment_method || '').trim().toLowerCase();
+  const method = String(
+    req.body?.payment_method || ''
+  ).trim().toLowerCase();
+
+  const methods = req.body?.payment_methods;
+
+  const containsCard =
+    method === 'card' ||
+    (
+      Array.isArray(methods) &&
+      methods.some((item) =>
+        String(item?.payment_method || '')
+          .trim()
+          .toLowerCase() === 'card'
+      )
+    );
 
   if (
-    method === 'card' &&
+    containsCard &&
     !(req.gymStaff?.permissions || []).includes(
       'member_billing.payments.receive.card'
     )

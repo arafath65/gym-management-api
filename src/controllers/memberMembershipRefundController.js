@@ -7,6 +7,10 @@ const {
   buildMemberAuditMetadata,
 } = require('../services/gymAuditService');
 
+const {
+  loadPaymentMethods,
+} = require('../services/paymentMethodService');
+
 const REFUND_METHODS = new Set([
   'original_method',
   'cash',
@@ -914,6 +918,27 @@ const createMemberPaymentRefund = async (req, res) => {
           refundable_amount: existingRefundable.refundable_amount,
         },
       });
+    }
+
+    const originalPaymentMethods = await loadPaymentMethods(
+      connection,
+      'membership',
+      context.organizationId,
+      allocation.payment_id
+    );
+
+    if (
+      refundMethod === 'original_method' &&
+      (
+        originalPaymentMethods.length > 1 ||
+        allocation.original_payment_method === 'mixed'
+      )
+    ) {
+      throw new RefundError(
+        400,
+        'EXPLICIT_REFUND_METHOD_REQUIRED',
+        'This receipt contains multiple payment methods. Select the actual refund method instead of Original Method.'
+      );
     }
 
     if (allocation.payment_status !== 'posted') {

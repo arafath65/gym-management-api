@@ -202,6 +202,10 @@ const invoiceJoinParams = (orgId) => [
   orgId,
 ];
 
+const {
+  getGrossPaymentMethodBreakdown,
+} = require('../services/paymentCollectionsService');
+
 const getCollectionsSummary = (req, res) => withAuditedRead(
   req,
   res,
@@ -374,7 +378,38 @@ const [invoiceRows] = await connection.query(
       'member_billing.dashboard.outstanding_collection.view'
     );
 
+    const canViewProgramCollections =
+      canCollected &&
+      hasPermission(req, 'member_billing.reports.view') &&
+      hasPermission(req, 'member_programs.view') &&
+      hasPermission(req, 'member_program_billing.invoices.view') &&
+      hasPermission(req, 'member_program_billing.payments.view');
+
+    const grossPaymentMethodBreakdown = canCollected
+      ? await getGrossPaymentMethodBreakdown(
+          connection,
+          orgId,
+          context.branchId,
+          {
+            includeProgramPayments: canViewProgramCollections,
+          }
+        )
+      : null;
+
     return {
+      gross_payment_method_breakdown: grossPaymentMethodBreakdown,
+
+      payment_breakdown_scope: canCollected
+        ? {
+            branch_id: context.branchId,
+            period: 'all_time',
+            basis: 'gross_posted_payments',
+            includes_memberships: true,
+            includes_programs: canViewProgramCollections,
+            refunds_deducted: false,
+          }
+        : null,
+
       summary: {
         active_memberships: canActive
           ? Number(activeRows[0]?.active_memberships || 0)

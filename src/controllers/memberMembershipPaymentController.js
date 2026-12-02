@@ -7,6 +7,13 @@ const {
   buildMemberAuditMetadata,
 } = require('../services/gymAuditService');
 
+const {
+  normalizePaymentMethods,
+  getParentPaymentMethod,
+  savePaymentMethods,
+  loadPaymentMethods,
+  samePaymentMethods,
+} = require('../services/paymentMethodService');
 const PAYMENT_METHODS = new Set([
   'cash',
   'card',
@@ -541,6 +548,12 @@ const getPaymentRecord = async (
     amount: String(row.amount),
     currency_code: row.currency_code,
     payment_method: row.payment_method,
+    payment_methods: await loadPaymentMethods(
+      connection,
+      'membership',
+      organizationId,
+      row.id
+    ),
     payment_reference: row.payment_reference,
     status: row.status,
     notes: row.notes,
@@ -657,6 +670,20 @@ const listMemberInvoicePayments = async (req, res) => {
       context.invoiceId
     );
 
+    const methodEntries = await Promise.all(
+      rows.map(async (row) => [
+        String(row.id),
+        await loadPaymentMethods(
+          db,
+          'membership',
+          context.organizationId,
+          row.id
+        ),
+      ])
+    );
+
+    const methodsByPayment = new Map(methodEntries);
+
     return res.json({
       success: true,
       invoice_id: context.invoiceId,
@@ -670,6 +697,7 @@ const listMemberInvoicePayments = async (req, res) => {
         amount: String(row.amount),
         currency_code: row.currency_code,
         payment_method: row.payment_method,
+        payment_methods: methodsByPayment.get(String(row.id)) || [],
         payment_reference: row.payment_reference,
         status: row.status,
         notes: row.notes,
@@ -719,6 +747,7 @@ const receiveMemberInvoicePayment = async (req, res) => {
       new Set([
         'amount',
         'payment_method',
+        'payment_methods',
         'payment_reference',
         'notes',
         'idempotency_key',
@@ -727,24 +756,57 @@ const receiveMemberInvoicePayment = async (req, res) => {
 
     const amount = parseMoney(body.amount);
 
-    if (
-      typeof body.payment_method !== 'string' ||
-      !PAYMENT_METHODS.has(body.payment_method.trim().toLowerCase())
-    ) {
-      throw new PaymentError(
-        400,
-        'INVALID_PAYMENT_METHOD',
-        'Select a valid payment method.'
+    let paymentMethods = null;
+    let paymentMethod;
+    let paymentReference;
+
+    if (body.payment_methods !== undefined) {
+      if (
+        body.payment_method !== undefined ||
+        body.payment_reference !== undefined
+      ) {
+        throw new PaymentError(
+          400,
+          'AMBIGUOUS_PAYMENT_METHOD',
+          'Provide payment_methods without legacy payment method fields.'
+        );
+      }
+
+      paymentMethods = normalizePaymentMethods({
+        methods: body.payment_methods,
+        totalCents: amount.cents,
+        permissions: req.gymStaff?.permissions || [],
+        ErrorClass: PaymentError,
+      });
+
+      paymentMethod = getParentPaymentMethod(paymentMethods);
+
+      paymentReference = paymentMethods.length === 1
+        ? paymentMethods[0].payment_reference
+        : null;
+    } else {
+      if (
+        typeof body.payment_method !== 'string' ||
+        !PAYMENT_METHODS.has(
+          body.payment_method.trim().toLowerCase()
+        )
+      ) {
+        throw new PaymentError(
+          400,
+          'INVALID_PAYMENT_METHOD',
+          'Select a valid payment method.'
+        );
+      }
+
+      paymentMethod = body.payment_method.trim().toLowerCase();
+
+      paymentReference = normalizeOptionalText(
+        body.payment_reference,
+        'payment_reference',
+        120
       );
     }
 
-    const paymentMethod = body.payment_method.trim().toLowerCase();
-
-    const paymentReference = normalizeOptionalText(
-      body.payment_reference,
-      'payment_reference',
-      120
-    );
 
     const notes = normalizeOptionalText(
       body.notes,
@@ -795,7 +857,22 @@ const receiveMemberInvoicePayment = async (req, res) => {
     );
 
     if (existing) {
+      const storedPaymentMethods = await loadPaymentMethods(
+        connection,
+        'membership',
+        context.organizationId,
+        existing.id
+      );
+
+      const sameMethodBreakdown = paymentMethods === null
+        ? storedPaymentMethods.length === 0
+        : samePaymentMethods(
+            storedPaymentMethods,
+            paymentMethods
+          );
+
       const sameRequest =
+        sameMethodBreakdown &&
         existing.invoice_id != null &&
         Number(existing.invoice_id) === context.invoiceId &&
         Number(existing.payer_member_id) === context.memberId &&
@@ -927,6 +1004,16 @@ const receiveMemberInvoicePayment = async (req, res) => {
 
     const paymentId = Number(paymentInsert.insertId);
 
+    if (paymentMethods !== null) {
+      await savePaymentMethods(
+        connection,
+        'membership',
+        context.organizationId,
+        paymentId,
+        paymentMethods
+      );
+    }
+
     // One receipt is allocated to this invoice in this API version.
     await connection.query(
       `INSERT INTO member_membership_payment_allocations
@@ -981,6 +1068,7 @@ const receiveMemberInvoicePayment = async (req, res) => {
           allocated_amount: amount.value,
           currency_code: invoice.currency_code,
           payment_method: paymentMethod,
+          payment_methods: paymentMethods,
           payment_status: 'posted',
           invoice_balance_due: newBalance.balance_due,
           invoice_payment_status: newBalance.payment_status,
@@ -1392,6 +1480,12 @@ const getMembershipPaymentReceipt = async (
     amount: String(first.amount),
     currency_code: first.currency_code,
     payment_method: first.payment_method,
+    payment_methods: await loadPaymentMethods(
+      connection,
+      'membership',
+      organizationId,
+      first.id
+    ),
     payment_reference: first.payment_reference,
     status: first.status,
     notes: first.notes,
@@ -1421,6 +1515,7 @@ const receiveMembershipPayment = async (req, res) => {
       new Set([
         'amount',
         'payment_method',
+        'payment_methods',
         'payment_reference',
         'notes',
         'idempotency_key',
@@ -1429,23 +1524,57 @@ const receiveMembershipPayment = async (req, res) => {
 
     const amount = parseMoney(body.amount);
 
-    if (
-      typeof body.payment_method !== 'string' ||
-      !PAYMENT_METHODS.has(body.payment_method.trim().toLowerCase())
-    ) {
-      throw new PaymentError(
-        400,
-        'INVALID_PAYMENT_METHOD',
-        'Select a valid payment method.'
+    let paymentMethods = null;
+    let paymentMethod;
+    let paymentReference;
+
+    if (body.payment_methods !== undefined) {
+      if (
+        body.payment_method !== undefined ||
+        body.payment_reference !== undefined
+      ) {
+        throw new PaymentError(
+          400,
+          'AMBIGUOUS_PAYMENT_METHOD',
+          'Provide payment_methods without legacy payment method fields.'
+        );
+      }
+
+      paymentMethods = normalizePaymentMethods({
+        methods: body.payment_methods,
+        totalCents: amount.cents,
+        permissions: req.gymStaff?.permissions || [],
+        ErrorClass: PaymentError,
+      });
+
+      paymentMethod = getParentPaymentMethod(paymentMethods);
+
+      paymentReference = paymentMethods.length === 1
+        ? paymentMethods[0].payment_reference
+        : null;
+    } else {
+      if (
+        typeof body.payment_method !== 'string' ||
+        !PAYMENT_METHODS.has(
+          body.payment_method.trim().toLowerCase()
+        )
+      ) {
+        throw new PaymentError(
+          400,
+          'INVALID_PAYMENT_METHOD',
+          'Select a valid payment method.'
+        );
+      }
+
+      paymentMethod = body.payment_method.trim().toLowerCase();
+
+      paymentReference = normalizeOptionalText(
+        body.payment_reference,
+        'payment_reference',
+        120
       );
     }
 
-    const paymentMethod = body.payment_method.trim().toLowerCase();
-    const paymentReference = normalizeOptionalText(
-      body.payment_reference,
-      'payment_reference',
-      120
-    );
     const notes = normalizeOptionalText(body.notes, 'notes', 500);
     const idempotencyKey = normalizeIdempotencyKey(body.idempotency_key);
 
@@ -1493,7 +1622,22 @@ const receiveMembershipPayment = async (req, res) => {
         receipt.allocations.every((allocation) =>
           allocation.membership_id === context.membershipId
         );
+      const storedPaymentMethods = await loadPaymentMethods(
+        connection,
+        'membership',
+        context.organizationId,
+        existing.id
+      );
+
+      const sameMethodBreakdown = paymentMethods === null
+        ? storedPaymentMethods.length === 0
+        : samePaymentMethods(
+            storedPaymentMethods,
+            paymentMethods
+          );
+
       const sameRequest =
+        sameMethodBreakdown &&
         sameMembership &&
         Number(existing.payer_member_id) === context.memberId &&
         decimalToCents(existing.amount) === amount.cents &&
@@ -1662,6 +1806,16 @@ const receiveMembershipPayment = async (req, res) => {
     );
 
     const paymentId = Number(paymentInsert.insertId);
+
+    if (paymentMethods !== null) {
+      await savePaymentMethods(
+        connection,
+        'membership',
+        context.organizationId,
+        paymentId,
+        paymentMethods
+      );
+    }
     let remainingCents = amount.cents;
     const createdAllocations = [];
     const updatedInvoiceBalances = [];
@@ -1750,6 +1904,7 @@ const receiveMembershipPayment = async (req, res) => {
           amount: amount.value,
           currency_code: currencyCode,
           payment_method: paymentMethod,
+          payment_methods: paymentMethods,
           payment_status: 'posted',
           allocations: createdAllocations,
           total_outstanding_after: centsToDecimal(

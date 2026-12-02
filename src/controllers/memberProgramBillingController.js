@@ -7,6 +7,13 @@ const {
   buildMemberAuditMetadata,
 } = require('../services/gymAuditService');
 
+const {
+  normalizePaymentMethods,
+  getParentPaymentMethod,
+  savePaymentMethods,
+  loadPaymentMethods,
+  samePaymentMethods,
+} = require('../services/paymentMethodService');
 const PAYMENT_METHODS = new Set([
   'cash',
   'card',
@@ -390,6 +397,12 @@ const getPaymentRecord = async (
     amount: String(row.amount),
     currency_code: row.currency_code,
     payment_method: row.payment_method,
+    payment_methods: await loadPaymentMethods(
+      connection,
+      'program',
+      context.organizationId,
+      row.id
+    ),
     payment_reference: row.payment_reference,
     status: row.status,
     voided_at: row.voided_at,
@@ -538,6 +551,20 @@ const listProgramInvoicePayments = async (req, res) => {
       [context.organizationId, context.assignmentId ? invoiceRow.id : 0]
     );
 
+    const methodEntries = await Promise.all(
+      rows.map(async (row) => [
+        String(row.id),
+        await loadPaymentMethods(
+          db,
+          'program',
+          context.organizationId,
+          row.id
+        ),
+      ])
+    );
+
+    const methodsByPayment = new Map(methodEntries);
+
     return res.json({
       success: true,
       invoice: serializeInvoice(invoiceRow),
@@ -551,6 +578,7 @@ const listProgramInvoicePayments = async (req, res) => {
         amount: String(row.amount),
         currency_code: row.currency_code,
         payment_method: row.payment_method,
+        payment_methods: methodsByPayment.get(String(row.id)) || [],
         payment_reference: row.payment_reference,
         status: row.status,
         voided_at: row.voided_at,
@@ -584,6 +612,7 @@ const receiveProgramInvoicePayment = async (req, res) => {
       new Set([
         'amount',
         'payment_method',
+        'payment_methods',
         'payment_reference',
         'notes',
         'idempotency_key',
@@ -592,23 +621,57 @@ const receiveProgramInvoicePayment = async (req, res) => {
 
     const amount = parseMoney(body.amount);
 
-    if (
-      typeof body.payment_method !== 'string' ||
-      !PAYMENT_METHODS.has(body.payment_method.trim().toLowerCase())
-    ) {
-      throw new ProgramBillingError(
-        400,
-        'INVALID_PROGRAM_PAYMENT_METHOD',
-        'Select a valid payment method.'
+    let paymentMethods = null;
+    let paymentMethod;
+    let paymentReference;
+
+    if (body.payment_methods !== undefined) {
+      if (
+        body.payment_method !== undefined ||
+        body.payment_reference !== undefined
+      ) {
+        throw new ProgramBillingError(
+          400,
+          'AMBIGUOUS_PAYMENT_METHOD',
+          'Provide payment_methods without legacy payment method fields.'
+        );
+      }
+
+      paymentMethods = normalizePaymentMethods({
+        methods: body.payment_methods,
+        totalCents: amount.cents,
+        permissions: req.gymStaff?.permissions || [],
+        ErrorClass: ProgramBillingError,
+      });
+
+      paymentMethod = getParentPaymentMethod(paymentMethods);
+
+      paymentReference = paymentMethods.length === 1
+        ? paymentMethods[0].payment_reference
+        : null;
+    } else {
+      if (
+        typeof body.payment_method !== 'string' ||
+        !PAYMENT_METHODS.has(
+          body.payment_method.trim().toLowerCase()
+        )
+      ) {
+        throw new ProgramBillingError(
+          400,
+          'INVALID_PAYMENT_METHOD',
+          'Select a valid payment method.'
+        );
+      }
+
+      paymentMethod = body.payment_method.trim().toLowerCase();
+
+      paymentReference = normalizeText(
+        body.payment_reference,
+        'payment_reference',
+        120
       );
     }
 
-    const paymentMethod = body.payment_method.trim().toLowerCase();
-    const paymentReference = normalizeText(
-      body.payment_reference,
-      'payment_reference',
-      120
-    );
     const notes = normalizeText(body.notes, 'notes', 500);
     const idempotencyKey = parseIdempotencyKey(body.idempotency_key);
 
@@ -646,7 +709,22 @@ const receiveProgramInvoicePayment = async (req, res) => {
     if (existingRows.length) {
       const existing = existingRows[0];
 
+      const storedPaymentMethods = await loadPaymentMethods(
+        connection,
+        'program',
+        context.organizationId,
+        existing.id
+      );
+
+      const sameMethodBreakdown = paymentMethods === null
+        ? storedPaymentMethods.length === 0
+        : samePaymentMethods(
+            storedPaymentMethods,
+            paymentMethods
+          );
+
       const sameRequest =
+        sameMethodBreakdown &&
         Number(existing.invoice_id) === Number(invoiceRow.id) &&
         Number(existing.payer_member_id) === context.memberId &&
         decimalToCents(existing.amount) === amount.cents &&
@@ -761,6 +839,16 @@ const receiveProgramInvoicePayment = async (req, res) => {
     );
 
     const paymentId = Number(insertResult.insertId);
+
+    if (paymentMethods !== null) {
+      await savePaymentMethods(
+        connection,
+        'program',
+        context.organizationId,
+        paymentId,
+        paymentMethods
+      );
+    }
     context.invoiceId = Number(invoiceRow.id);
 
     await writeAuditLog(connection, req, context, {
@@ -784,6 +872,7 @@ const receiveProgramInvoicePayment = async (req, res) => {
         amount: amount.value,
         currency_code: invoice.currency_code,
         payment_method: paymentMethod,
+          payment_methods: paymentMethods,
         payment_status: 'posted',
         outstanding_after: centsToDecimal(balanceCents - amount.cents),
       },
