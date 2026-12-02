@@ -735,7 +735,9 @@ const getFinancialReport = async (req, res) => {
     const page = req.query.page === undefined
       ? 1 : positiveId(req.query.page);
 
-    const pageSize = 50;
+    const exportAll = req.query.export_all === "1";
+
+    const pageSize = exportAll ? 10000 : 50;
 
     if (!page || page > 100000) {
       throw new ReportError(400, "Invalid report page.");
@@ -778,6 +780,27 @@ const getFinancialReport = async (req, res) => {
        ORDER BY currency_code`,
       params
     );
+
+    if (exportAll) {
+      const exportCount = summaries.reduce(
+        (sum, row) => sum + Number(row.record_count),
+        0
+      );
+
+      if (page !== 1) {
+        throw new ReportError(
+          400,
+          "Export requests must start at page one."
+        );
+      }
+
+      if (exportCount > pageSize) {
+        throw new ReportError(
+          400,
+          "This report exceeds 10,000 records. Narrow the reporting period before exporting."
+        );
+      }
+    }
 
     const [chartRows] = await connection.query(
       `SELECT
@@ -993,6 +1016,7 @@ const getFinancialReport = async (req, res) => {
         record_id: Number(row.record_id),
         amount: String(row.amount)
       })),
+      export_complete: exportAll,
       pagination: {
         page,
         page_size: pageSize,
