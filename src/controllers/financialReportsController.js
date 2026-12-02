@@ -45,6 +45,11 @@ const definitions = new Map([
     group: "LEFT(event_date, 7)",
     permissions: combinedPermissions
   }],
+  ["category", {
+    sources: ["membership", "program", "refund"],
+    group: "category",
+    permissions: combinedPermissions
+  }],
   ["membership", {
     sources: ["membership", "refund"],
     group: "LEFT(event_date, 10)",
@@ -996,6 +1001,22 @@ const getFinancialReport = async (req, res) => {
         gross_received: String(row.gross_received),
         refunds: String(row.refunds),
         total_amount: String(row.total_amount),
+
+        ...(report === "category" ? {
+          membership_net: String(
+            chartRows.find((item) =>
+              item.currency_code === row.currency_code &&
+              item.label === "Membership"
+            )?.amount ?? "0.00"
+          ),
+
+          program_net: String(
+            chartRows.find((item) =>
+              item.currency_code === row.currency_code &&
+              item.label === "Fitness Programs"
+            )?.amount ?? "0.00"
+          )
+        } : {}),
         ...(isCollectionReport ? {
           outstanding_amount:
             outstandingStatus === "available"
