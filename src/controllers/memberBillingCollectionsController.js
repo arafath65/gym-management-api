@@ -793,6 +793,10 @@ const total = Number(countRows[0]?.total || 0);
 
         primary_member.member_code,
         primary_member.full_name AS member_name,
+        COALESCE(
+          NULLIF(TRIM(primary_member.phone_primary), ''),
+          NULLIF(TRIM(primary_member.phone_secondary), '')
+        ) AS member_contact,
 
         tm.plan_code_snapshot AS plan_code,
         tm.plan_name_snapshot AS plan_name,
@@ -870,6 +874,12 @@ const total = Number(countRows[0]?.total || 0);
         membership_status: row.membership_status,
         member_code: row.member_code,
         member_name: row.member_name,
+      member_contact: Array.isArray(req.gymStaff?.permissions) &&
+        req.gymStaff.permissions.includes('members.view')
+        ? row.member_contact || null
+        : null,
+      member_contact_visible: Array.isArray(req.gymStaff?.permissions) &&
+        req.gymStaff.permissions.includes('members.view'),
 
         plan_code: row.plan_code,
         plan_name: row.plan_name,
@@ -1035,6 +1045,10 @@ const getProgramAssignmentReport = (req, res) => withAuditedRead(
          mpa.member_id,
          member.member_code,
          member.full_name AS member_name,
+         COALESCE(
+           NULLIF(TRIM(member.phone_primary), ''),
+           NULLIF(TRIM(member.phone_secondary), '')
+         ) AS member_contact,
          mpa.program_id,
          mpa.membership_plan_id,
          mpa.branch_id,
@@ -1143,6 +1157,12 @@ const getProgramAssignmentReport = (req, res) => withAuditedRead(
       member_id: Number(row.member_id),
       member_code: row.member_code,
       member_name: row.member_name,
+      member_contact: Array.isArray(req.gymStaff?.permissions) &&
+        req.gymStaff.permissions.includes('members.view')
+        ? row.member_contact || null
+        : null,
+      member_contact_visible: Array.isArray(req.gymStaff?.permissions) &&
+        req.gymStaff.permissions.includes('members.view'),
 
       program_id: row.program_id == null
         ? null
