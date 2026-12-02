@@ -823,6 +823,112 @@ const getFinancialReport = async (req, res) => {
       }
     }
 
+    const reportSummaries = summaries.map((row) => ({
+      ...row
+    }));
+
+    const isCollectionReport =
+      ["daily", "monthly", "annual"].includes(report);
+
+    let outstandingStatus = "restricted";
+
+    if (isCollectionReport) {
+      const outstandingConfig = definitions.get("outstanding");
+
+      const canViewOutstanding =
+        outstandingConfig.permissions.every(
+          (permission) => permissions.has(permission)
+        );
+
+      if (canViewOutstanding) {
+        try {
+          const outstandingSources =
+            outstandingConfig.sources.map((source) =>
+              buildSource(
+                source,
+                scope,
+                { from: null, to: null },
+                "outstanding",
+                false,
+                false
+              )
+            );
+
+          const outstandingSql = outstandingSources
+            .map((source) => source.sql)
+            .join("\nUNION ALL\n");
+
+          const outstandingParams = outstandingSources
+            .flatMap((source) => source.params);
+
+          const [outstandingRows] = await connection.query(
+            `SELECT
+               currency_code,
+               SUM(amount) AS outstanding_amount
+             FROM (${outstandingSql}) outstanding_events
+             WHERE amount > 0
+             GROUP BY currency_code
+             ORDER BY currency_code`,
+            outstandingParams
+          );
+
+          const outstandingByCurrency = new Map(
+            outstandingRows.map((row) => [
+              row.currency_code,
+              String(row.outstanding_amount)
+            ])
+          );
+
+          const existingCurrencies = new Set();
+
+          for (const row of reportSummaries) {
+            existingCurrencies.add(row.currency_code);
+
+            row.outstanding_amount =
+              outstandingByCurrency.get(row.currency_code)
+              ?? "0.00";
+          }
+
+          // Show outstanding balances even when the selected
+          // collection period contains no payments.
+
+          for (const row of outstandingRows) {
+            if (!existingCurrencies.has(row.currency_code)) {
+              reportSummaries.push({
+                currency_code: row.currency_code,
+                record_count: 0,
+                gross_received: "0.00",
+                refunds: "0.00",
+                total_amount: "0.00",
+                outstanding_amount:
+                  String(row.outstanding_amount)
+              });
+            }
+          }
+
+          outstandingStatus = "available";
+        } catch (error) {
+          outstandingStatus = "unavailable";
+
+          for (const row of reportSummaries) {
+            delete row.outstanding_amount;
+          }
+
+          console.error(
+            "COLLECTION_OUTSTANDING_FAILED:",
+            error.code || "",
+            error.message
+          );
+        }
+      }
+    }
+
+    reportSummaries.sort((a, b) =>
+      String(a.currency_code).localeCompare(
+        String(b.currency_code)
+      )
+    );
+
     const totalRecords = summaries.reduce(
       (sum, row) => sum + Number(row.record_count),
       0
@@ -861,12 +967,19 @@ const getFinancialReport = async (req, res) => {
       period,
       member_details_visible: canViewMembers,
       staff_details_visible: canViewStaff,
-      summary: summaries.map((row) => ({
+      summary: reportSummaries.map((row) => ({
         currency_code: row.currency_code,
         record_count: Number(row.record_count),
         gross_received: String(row.gross_received),
         refunds: String(row.refunds),
-        total_amount: String(row.total_amount)
+        total_amount: String(row.total_amount),
+        ...(isCollectionReport ? {
+          outstanding_amount:
+            outstandingStatus === "available"
+              ? String(row.outstanding_amount ?? "0.00")
+              : null,
+          outstanding_status: outstandingStatus
+        } : {})
       })),
       payment_method_breakdown: paymentMethodBreakdown,
       payment_method_error: paymentMethodError,
