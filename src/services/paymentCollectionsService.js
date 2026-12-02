@@ -40,8 +40,8 @@ const getGrossPaymentMethodBreakdown = async (
          SELECT
            p.id AS payment_id,
            p.currency_code,
-           d.payment_method,
-           d.card_type,
+           CONVERT(d.payment_method USING utf8mb4) COLLATE utf8mb4_0900_ai_ci AS payment_method,
+           CONVERT(d.card_type USING utf8mb4) COLLATE utf8mb4_0900_ai_ci AS card_type,
            d.amount
 
          FROM ${tables.parent} p
@@ -59,8 +59,8 @@ const getGrossPaymentMethodBreakdown = async (
          SELECT
            p.id AS payment_id,
            p.currency_code,
-           p.payment_method,
-           NULL AS card_type,
+           CONVERT(p.payment_method USING utf8mb4) COLLATE utf8mb4_0900_ai_ci AS payment_method,
+           CONVERT(NULL USING utf8mb4) COLLATE utf8mb4_0900_ai_ci AS card_type,
            p.amount
 
          FROM ${tables.parent} p
