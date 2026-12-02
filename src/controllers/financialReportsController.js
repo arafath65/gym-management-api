@@ -1,6 +1,7 @@
 "use strict";
 
 const db = require("../config/db");
+
 const { writeAuditLog } = require("../services/gymAuditService");
 
 class ReportError extends Error {
@@ -441,6 +442,261 @@ const buildSource = (source, scope, period, report, canViewMembers, canViewStaff
   };
 };
 
+const reportMoneyToCents = (value) => {
+  const text = String(value ?? "").trim();
+  const match = /^(\d+)(?:\.(\d{1,2}))?$/.exec(text);
+
+  if (!match) {
+    throw new Error("Invalid payment method amount.");
+  }
+
+  return BigInt(match[1]) * 100n +
+    BigInt((match[2] || "").padEnd(2, "0"));
+};
+
+const reportCentsToMoney = (value) =>
+  `${value / 100n}.${String(value % 100n).padStart(2, "0")}`;
+
+const reportPaymentLabels = new Map([
+  ["cash", "Cash"],
+  ["card", "Card"],
+  ["bank_transfer", "Bank Transfer"],
+  ["cheque", "Cheque"],
+  ["mobile_wallet", "Mobile Wallet"],
+  ["online", "Online"],
+  ["other", "Other"]
+]);
+
+const buildPaymentMethodBreakdown = async (
+  connection,
+  scope,
+  period,
+  summaries
+) => {
+  if (!scope.ids.length || !period.from || !period.to) {
+    throw new Error("Invalid payment reporting scope.");
+  }
+
+  const paymentTables = [
+    {
+      parent: "member_membership_payments",
+      methods: "member_membership_payment_methods"
+    },
+    {
+      parent: "member_program_payments",
+      methods: "member_program_payment_methods"
+    }
+  ];
+
+  const placeholders = scope.ids.map(() => "?").join(", ");
+
+  const params = [
+    scope.organizationId,
+    ...scope.ids,
+    period.from,
+    period.to
+  ];
+
+  const grouped = new Map();
+  const currencyTotals = new Map();
+
+  for (const tables of paymentTables) {
+    const fromSql = `
+      FROM ${tables.parent} p
+
+      LEFT JOIN ${tables.methods} d
+        ON d.organization_id = p.organization_id
+       AND d.payment_id = p.id
+
+      WHERE p.organization_id = ?
+        AND p.branch_id IN (${placeholders})
+        AND p.status = 'posted'
+        AND p.payment_date >= ?
+        AND p.payment_date < DATE_ADD(?, INTERVAL 1 DAY)
+    `;
+
+    // Use method entries when available.
+    // Fall back to the original legacy receipt method
+    // only when no detail entries exist.
+
+    const amountSql = `
+      CASE
+        WHEN d.payment_id IS NULL THEN p.amount
+        ELSE d.amount
+      END
+    `;
+
+    const methodSql = `
+      CASE
+        WHEN d.payment_id IS NULL THEN
+          CONVERT(p.payment_method USING utf8mb4)
+            COLLATE utf8mb4_0900_ai_ci
+        ELSE
+          CONVERT(d.payment_method USING utf8mb4)
+            COLLATE utf8mb4_0900_ai_ci
+      END
+    `;
+
+    // Validate every individual receipt before aggregation.
+
+    const [validation] = await connection.query(
+      `SELECT COUNT(*) AS invalid_count
+       FROM (
+         SELECT p.id
+         ${fromSql}
+
+         GROUP BY p.id, p.amount
+
+         HAVING
+           p.amount IS NULL
+           OR p.amount <= 0
+           OR COALESCE(SUM(${amountSql}), 0) <> p.amount
+           OR SUM(
+             CASE
+               WHEN d.payment_id IS NOT NULL
+                AND (d.amount IS NULL OR d.amount <= 0)
+               THEN 1
+               ELSE 0
+             END
+           ) > 0
+       ) invalid_receipts`,
+      params
+    );
+
+    if (Number(validation[0]?.invalid_count ?? 0) > 0) {
+      throw new Error(
+        "One or more payment method totals do not reconcile."
+      );
+    }
+
+    // Aggregate complete matching receipts in SQL.
+    // No per-receipt queries and no pagination limit.
+
+    const [rows] = await connection.query(
+      `SELECT
+         currency_code,
+         method_code,
+         SUM(method_amount) AS gross_amount
+       FROM (
+         SELECT
+           p.currency_code,
+           ${methodSql} AS method_code,
+           ${amountSql} AS method_amount
+
+         ${fromSql}
+       ) method_entries
+
+       GROUP BY currency_code, method_code
+
+       ORDER BY currency_code, method_code`,
+      params
+    );
+
+    for (const row of rows) {
+      const currency = String(row.currency_code || "")
+        .trim()
+        .toUpperCase();
+
+      const method = String(row.method_code || "")
+        .trim()
+        .toLowerCase();
+
+      if (!/^[A-Z]{3}$/.test(currency)) {
+        throw new Error("Invalid report currency.");
+      }
+
+      if (!reportPaymentLabels.has(method)) {
+        throw new Error(
+          "Unrecognized or incomplete payment method."
+        );
+      }
+
+      const amount = reportMoneyToCents(
+        row.gross_amount
+      );
+
+      const key = JSON.stringify([
+        currency,
+        method
+      ]);
+
+      const item = grouped.get(key) || {
+        currency_code: currency,
+        method,
+        label: reportPaymentLabels.get(method),
+        cents: 0n
+      };
+
+      item.cents += amount;
+
+      grouped.set(key, item);
+
+      currencyTotals.set(
+        currency,
+        (currencyTotals.get(currency) || 0n) + amount
+      );
+    }
+  }
+
+  // Final reconciliation against the main Collection Report.
+
+  for (const summary of summaries) {
+    const currency = String(summary.currency_code)
+      .trim()
+      .toUpperCase();
+
+    const expected = reportMoneyToCents(
+      summary.gross_received
+    );
+
+    const actual = currencyTotals.get(currency) || 0n;
+
+    if (expected !== actual) {
+      throw new Error(
+        "Payment method totals differ from gross collections."
+      );
+    }
+
+    currencyTotals.delete(currency);
+  }
+
+  if ([...currencyTotals.values()].some(
+    (amount) => amount !== 0n
+  )) {
+    throw new Error(
+      "Unexpected currency in payment method totals."
+    );
+  }
+
+  const rows = [...grouped.values()];
+
+  rows.sort((a, b) => {
+    const currencyOrder = a.currency_code.localeCompare(
+      b.currency_code
+    );
+
+    if (currencyOrder !== 0) {
+      return currencyOrder;
+    }
+
+    if (a.cents === b.cents) {
+      return a.label.localeCompare(b.label);
+    }
+
+    return a.cents > b.cents ? -1 : 1;
+  });
+
+  return {
+    rows: rows.map((row) => ({
+      currency_code: row.currency_code,
+      method: row.method,
+      label: row.label,
+      amount: reportCentsToMoney(row.cents)
+    })),
+    error: null
+  };
+};
+
 const getFinancialReport = async (req, res) => {
   let connection;
   let started = false;
@@ -542,6 +798,31 @@ const getFinancialReport = async (req, res) => {
       [...params, pageSize, (page - 1) * pageSize]
     );
 
+    let paymentMethodBreakdown = null;
+    let paymentMethodError = null;
+
+    if (["daily", "monthly", "annual"].includes(report)) {
+      try {
+        const breakdown = await buildPaymentMethodBreakdown(
+          connection,
+          scope,
+          period,
+          summaries
+        );
+
+        paymentMethodBreakdown = breakdown.rows;
+        paymentMethodError = breakdown.error;
+      } catch (error) {
+        console.error(
+          "PAYMENT_METHOD_REPORT_FAILED:",
+          error.message
+        );
+
+        paymentMethodError =
+          "Unable to reconcile the payment method breakdown.";
+      }
+    }
+
     const totalRecords = summaries.reduce(
       (sum, row) => sum + Number(row.record_count),
       0
@@ -587,6 +868,8 @@ const getFinancialReport = async (req, res) => {
         refunds: String(row.refunds),
         total_amount: String(row.total_amount)
       })),
+      payment_method_breakdown: paymentMethodBreakdown,
+      payment_method_error: paymentMethodError,
       chart: chartRows.map((row) => ({
         currency_code: row.currency_code,
         label: row.label,
