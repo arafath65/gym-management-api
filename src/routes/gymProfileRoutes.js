@@ -1,4 +1,4 @@
-﻿'use strict';
+'use strict';
 
 const express = require('express');
 const multer = require('multer');
@@ -72,6 +72,44 @@ const parseLogoUpload = (req, res, next) => {
 
 // All endpoints require an authenticated organization device and Gym Staff session.
 router.use(authenticateDevice, authenticateGymStaff);
+
+// Read-only business branding for authorized payment staff.
+// Organization context is derived from the authenticated session.
+const requireReceiptBrandingPermission = (req, res, next) => {
+  const permissions = Array.isArray(req.gymStaff?.permissions)
+    ? req.gymStaff.permissions
+    : [];
+
+  const allowed = [
+    'gym_profile.view',
+    'member_billing.payments.view',
+    'member_billing.payments.receive',
+    'member_program_billing.payments.view',
+    'member_program_billing.payments.receive',
+  ];
+
+  if (allowed.some(permission => permissions.includes(permission))) {
+    return next();
+  }
+
+  return res.status(403).json({
+    success: false,
+    code: 'GYM_PERMISSION_DENIED',
+    message: 'Receipt branding access is not permitted.',
+  });
+};
+
+router.get(
+  '/receipt-branding',
+  requireReceiptBrandingPermission,
+  getGymProfile
+);
+
+router.get(
+  '/receipt-branding/logo',
+  requireReceiptBrandingPermission,
+  getGymProfileLogo
+);
 
 router.get(
   '/',
