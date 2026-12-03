@@ -108,6 +108,106 @@ const definitions = new Map([
   }]
 ]);
 
+const revenueGroups = new Map([
+  ["date", "LEFT(event_date, 10)"],
+  ["month", "LEFT(event_date, 7)"],
+  ["category", "category"]
+]);
+
+const getRevenueConfig = (query = {}) => {
+  const allowedFilters = new Set([
+    "category",
+    "group_by",
+    "branch_id",
+    "from",
+    "to",
+    "page",
+    "export_all"
+  ]);
+
+  for (const key of Object.keys(query)) {
+    if (!allowedFilters.has(key)) {
+      throw new ReportError(
+        400,
+        `Unsupported revenue report filter: ${key}`
+      );
+    }
+  }
+
+  const category = query.category === undefined
+    ? "all"
+    : query.category;
+
+  const groupBy = query.group_by === undefined
+    ? "date"
+    : query.group_by;
+
+  const allowedCategories = [
+    "all",
+    "admission",
+    "membership",
+    "program"
+  ];
+
+  if (
+    typeof category !== "string" ||
+    !allowedCategories.includes(category)
+  ) {
+    throw new ReportError(
+      400,
+      "Invalid revenue billing category."
+    );
+  }
+
+  if (
+    typeof groupBy !== "string" ||
+    !revenueGroups.has(groupBy)
+  ) {
+    throw new ReportError(
+      400,
+      "Invalid revenue analysis grouping."
+    );
+  }
+
+  const categories = category === "all"
+    ? ["admission", "membership", "program"]
+    : [category];
+
+  const categoryConfigs = categories.map(
+    name => definitions.get(name)
+  );
+
+  const sources = [
+    ...new Set(
+      categoryConfigs.flatMap(
+        config => config.sources
+      )
+    )
+  ];
+
+  const permissions = [
+    ...new Set(
+      categoryConfigs.flatMap(
+        config => config.permissions
+      )
+    )
+  ];
+
+  return {
+    sources,
+    permissions,
+    group: revenueGroups.get(groupBy),
+    snapshot: false,
+
+    filters: {
+      category,
+      group_by: groupBy
+    },
+
+    coverage: categories
+  };
+};
+
 const positiveId = (value) => {
   const id = Number(value);
   return Number.isSafeInteger(id) && id > 0 ? id : null;
@@ -543,7 +643,8 @@ const buildPaymentMethodBreakdown = async (
   scope,
   period,
   summaries,
-  report = "collection"
+  report = "collection",
+  selectedSources = null
 ) => {
   if (!scope.ids.length || !period.from || !period.to) {
     throw new Error("Invalid payment reporting scope.");
@@ -555,20 +656,71 @@ const buildPaymentMethodBreakdown = async (
     requireDetails: true
   };
 
-  const paymentTables = report === "admission"
-    ? [admissionPaymentTables]
-    : [
-        {
-          parent: "member_membership_payments",
-          methods: "member_membership_payment_methods",
-          requireDetails: false
-        },
-        {
-          parent: "member_program_payments",
-          methods: "member_program_payment_methods",
-          requireDetails: false
-        }
-      ];
+  const availableTables = new Map([
+    ["admission", admissionPaymentTables],
+
+    ["membership", {
+      parent: "member_membership_payments",
+      methods: "member_membership_payment_methods",
+      requireDetails: false
+    }],
+
+    ["program", {
+      parent: "member_program_payments",
+      methods: "member_program_payment_methods",
+      requireDetails: false
+    }]
+  ]);
+
+  let paymentCategories;
+
+  if (report === "revenue") {
+    if (
+      !Array.isArray(selectedSources) ||
+      selectedSources.some(
+        source => ![
+          "admission",
+          "admission_refund",
+          "membership",
+          "program",
+          "refund"
+        ].includes(source)
+      )
+    ) {
+      throw new Error(
+        "Invalid revenue payment method scope."
+      );
+    }
+
+    paymentCategories = [
+      ...new Set(
+        selectedSources.filter(
+          source => availableTables.has(source)
+        )
+      )
+    ];
+
+    if (!paymentCategories.length) {
+      throw new Error(
+        "Revenue payment categories are required."
+      );
+    }
+
+  } else if (report === "admission") {
+    paymentCategories = ["admission"];
+
+  } else {
+    // Maintain compatibility with the original
+    // daily, monthly and annual report endpoints.
+    paymentCategories = [
+      "membership",
+      "program"
+    ];
+  }
+
+  const paymentTables = paymentCategories.map(
+    category => availableTables.get(category)
+  );
 
   const placeholders = scope.ids.map(() => "?").join(", ");
 
@@ -788,7 +940,12 @@ const getFinancialReport = async (req, res) => {
 
   try {
     const report = req.params.report;
-    const config = definitions.get(report);
+
+    const isRevenueReport = report === "revenue";
+
+    const config = isRevenueReport
+      ? getRevenueConfig(req.query)
+      : definitions.get(report);
 
     if (!config) {
       throw new ReportError(404, "Report not found.");
@@ -910,7 +1067,7 @@ const getFinancialReport = async (req, res) => {
     let paymentMethodError = null;
 
     if (
-      ["daily", "monthly", "annual", "admission"]
+      ["daily", "monthly", "annual", "admission", "revenue"]
         .includes(report)
     ) {
       try {
@@ -919,7 +1076,8 @@ const getFinancialReport = async (req, res) => {
           scope,
           period,
           summaries,
-          report
+          report,
+          isRevenueReport ? config.sources : null
         );
 
         paymentMethodBreakdown = breakdown.rows;
@@ -933,6 +1091,48 @@ const getFinancialReport = async (req, res) => {
         paymentMethodError =
           "Unable to reconcile the payment method breakdown.";
       }
+    }
+
+    let revenueCategoryTotals = null;
+
+    if (isRevenueReport) {
+      const [categoryRows] = await connection.query(
+        `SELECT
+           currency_code,
+           category,
+
+           COUNT(*) AS record_count,
+
+           SUM(
+             CASE WHEN event_type = 'payment'
+             THEN amount ELSE 0 END
+           ) AS gross_received,
+
+           SUM(
+             CASE WHEN event_type = 'refund'
+             THEN ABS(amount) ELSE 0 END
+           ) AS refunds,
+
+           SUM(amount) AS net_collected
+
+         FROM (${dataset}) events
+
+         GROUP BY currency_code, category
+
+         ORDER BY currency_code, category`,
+        params
+      );
+
+      revenueCategoryTotals = categoryRows.map(
+        row => ({
+          currency_code: row.currency_code,
+          category: row.category,
+          record_count: Number(row.record_count),
+          gross_received: String(row.gross_received),
+          refunds: String(row.refunds),
+          net_collected: String(row.net_collected)
+        })
+      );
     }
 
     const reportSummaries = summaries.map((row) => ({
@@ -1061,7 +1261,12 @@ const getFinancialReport = async (req, res) => {
         branch_ids: scope.ids,
         from: period.from,
         to: period.to,
-        page
+        page,
+
+        ...(isRevenueReport ? {
+          filters: config.filters,
+          coverage: config.coverage
+        } : {})
       }
     });
 
@@ -1077,6 +1282,21 @@ const getFinancialReport = async (req, res) => {
         branches: scope.branches
       },
       period,
+
+      ...(isRevenueReport ? {
+        report_filters: config.filters,
+        coverage: config.coverage,
+        category_totals: revenueCategoryTotals,
+
+        collection_basis: {
+          gross: "posted_payments",
+          refunds: "posted_refunds",
+          net: "gross_minus_refunds",
+          branch: "transaction_branch",
+          payment_methods: "gross_posted_payments"
+        }
+      } : {}),
+
       member_details_visible: canViewMembers,
       staff_details_visible: canViewStaff,
       summary: reportSummaries.map((row) => ({
@@ -1161,5 +1381,6 @@ module.exports = {
   buildSource,
   buildPaymentMethodBreakdown,
   resolveScope,
-  parsePeriod
+  parsePeriod,
+  getRevenueConfig
 };
