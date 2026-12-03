@@ -1,6 +1,11 @@
 "use strict";
 
 const db = require("../config/db");
+
+const {
+  canViewAdmissionDashboard,
+  loadAdmissionDashboardMetrics,
+} = require("../services/admissionDashboardService");
 const { writeAuditLog } = require("../services/gymAuditService");
 
 const PERMISSIONS = Object.freeze({
@@ -62,6 +67,9 @@ const getMetricVisibility = (req) => ({
   overdue: hasPermission(req, PERMISSIONS.overdue),
   target_manage: hasPermission(req, PERMISSIONS.targetManage),
   program_collections: hasPermission(req, PERMISSIONS.programCollections),
+  admission_fees: canViewAdmissionDashboard(
+    req.gymStaff?.permissions
+  ),
 });
 
 const getBranchScope = (req, context, suppliedBranchId) => {
@@ -977,6 +985,10 @@ const getDashboardSummary = async (req, res) => {
       attendance: emptyAttendanceMetrics(),
       collections: emptyCollectionMetrics(),
       program_collections: emptyCollectionMetrics(),
+
+      admission_fees: {
+        status: "restricted",
+      },
       expected_collection: { by_currency: [], by_branch: [] },
       outstanding_collection: { by_currency: [], by_branch: [] },
       overdue_members: {
@@ -1019,6 +1031,31 @@ const getDashboardSummary = async (req, res) => {
         scope,
         period
       );
+    }
+
+    if (visibility.admission_fees) {
+      try {
+        metrics.admission_fees =
+          await loadAdmissionDashboardMetrics(
+            connection,
+            context,
+            scope,
+            period
+          );
+      } catch (error) {
+        // Do not show a false zero balance.
+        // Keep the existing dashboard operational
+        // if the new admission metric fails.
+
+        console.error(
+          "ADMISSION_DASHBOARD_METRICS_FAILED:",
+          error.code || "CALCULATION_ERROR"
+        );
+
+        metrics.admission_fees = {
+          status: "unavailable",
+        };
+      }
     }
 
     if (visibility.expected) {
