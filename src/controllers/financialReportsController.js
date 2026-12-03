@@ -29,7 +29,17 @@ const combinedPermissions = [
   ...programPaymentPermissions
 ];
 
+const admissionReportPermissions = [
+  "admission_fees.view",
+  "admission_fees.reports.view"
+];
+
 const definitions = new Map([
+  ["admission", {
+    sources: ["admission", "admission_refund"],
+    group: "LEFT(event_date, 10)",
+    permissions: admissionReportPermissions
+  }],
   ["daily", {
     sources: ["membership", "program", "refund"],
     group: "category",
@@ -238,6 +248,62 @@ const buildSource = (source, scope, period, report, canViewMembers, canViewStaff
       condition = "p.status = 'posted'";
       break;
     }
+
+    case "admission":
+      table = "member_admission_payments";
+      alias = "p";
+
+      memberId = "p.payer_member_id";
+
+      date = "p.payment_date";
+      reference = "p.payment_number";
+      currency = "p.currency_code";
+
+      amount = "p.amount";
+
+      category = "Admission Fees";
+      kind = "payment";
+
+      detail = "p.payment_method";
+      staffId = "p.received_by_user_id";
+
+      condition = "p.status = 'posted'";
+
+      break;
+
+    case "admission_refund":
+      table = "member_admission_refunds";
+      alias = "r";
+
+      joins = `
+        INNER JOIN member_admission_payments p
+          ON p.organization_id = r.organization_id
+         AND p.id = r.payment_id
+         AND p.status = 'posted'
+      `;
+
+      memberId = "p.payer_member_id";
+
+      date = "r.refund_date";
+      reference = "r.refund_number";
+      currency = "r.currency_code";
+
+      amount = report === "refunds"
+        ? "r.refund_amount"
+        : "-r.refund_amount";
+
+      category = "Admission Fees";
+      kind = "refund";
+
+      detail = report === "refunds"
+        ? "r.refund_method"
+        : "CONCAT('Refund - ', r.refund_method)";
+
+      staffId = "r.created_by_user_id";
+
+      condition = "r.status = 'posted'";
+
+      break;
 
     case "refund":
       table = "member_membership_refunds";
@@ -476,22 +542,33 @@ const buildPaymentMethodBreakdown = async (
   connection,
   scope,
   period,
-  summaries
+  summaries,
+  report = "collection"
 ) => {
   if (!scope.ids.length || !period.from || !period.to) {
     throw new Error("Invalid payment reporting scope.");
   }
 
-  const paymentTables = [
-    {
-      parent: "member_membership_payments",
-      methods: "member_membership_payment_methods"
-    },
-    {
-      parent: "member_program_payments",
-      methods: "member_program_payment_methods"
-    }
-  ];
+  const admissionPaymentTables = {
+    parent: "member_admission_payments",
+    methods: "member_admission_payment_methods",
+    requireDetails: true
+  };
+
+  const paymentTables = report === "admission"
+    ? [admissionPaymentTables]
+    : [
+        {
+          parent: "member_membership_payments",
+          methods: "member_membership_payment_methods",
+          requireDetails: false
+        },
+        {
+          parent: "member_program_payments",
+          methods: "member_program_payment_methods",
+          requireDetails: false
+        }
+      ];
 
   const placeholders = scope.ids.map(() => "?").join(", ");
 
@@ -553,6 +630,9 @@ const buildPaymentMethodBreakdown = async (
          GROUP BY p.id, p.amount
 
          HAVING
+           ${tables.requireDetails
+             ? "COUNT(d.payment_id) = 0 OR"
+             : ""}
            p.amount IS NULL
            OR p.amount <= 0
            OR COALESCE(SUM(${amountSql}), 0) <> p.amount
@@ -829,13 +909,17 @@ const getFinancialReport = async (req, res) => {
     let paymentMethodBreakdown = null;
     let paymentMethodError = null;
 
-    if (["daily", "monthly", "annual"].includes(report)) {
+    if (
+      ["daily", "monthly", "annual", "admission"]
+        .includes(report)
+    ) {
       try {
         const breakdown = await buildPaymentMethodBreakdown(
           connection,
           scope,
           period,
-          summaries
+          summaries,
+          report
         );
 
         paymentMethodBreakdown = breakdown.rows;
@@ -1072,4 +1156,10 @@ const getFinancialReport = async (req, res) => {
   }
 };
 
-module.exports = { getFinancialReport };
+module.exports = {
+  getFinancialReport,
+  buildSource,
+  buildPaymentMethodBreakdown,
+  resolveScope,
+  parsePeriod
+};
