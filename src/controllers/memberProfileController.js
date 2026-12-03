@@ -422,6 +422,46 @@ const updateMember = async (req, res) => {
       errors.push('Registration source is invalid.');
     }
 
+    // Admission billing rollout protection.
+    // Serialize member edits with invoice and payment
+    // operations using the member row as the common lock.
+
+    const {
+      sameAdmissionSnapshot,
+    } = require('../services/admissionInvoiceService');
+
+    if (!transactionStarted) {
+      throw new Error('Member edit transaction is required.');
+    }
+
+    const [admissionLockRows] = await connection.query(
+      `SELECT
+         admission_fee_status,
+         admission_fee_amount,
+         admission_fee_currency
+       FROM members
+       WHERE organization_id = ?
+         AND id = ?
+       LIMIT 1
+       FOR UPDATE`,
+      [context.organizationId, memberId]
+    );
+
+    if (
+      admissionLockRows.length !== 1 ||
+      !sameAdmissionSnapshot(oldRow, admissionLockRows[0])
+    ) {
+      await connection.rollback();
+
+      transactionStarted = false;
+
+      return res.status(409).json({
+        success: false,
+        code: 'ADMISSION_PROFILE_RELOAD_REQUIRED',
+        message: 'Admission fee details have changed. Reload the member profile and try again.',
+      });
+    }
+
     let admissionFeeAmount = String(oldRow.admission_fee_amount);
     if (hasOwn(body, 'admission_fee_amount')) {
       const parsedAmount = parseMoney(body.admission_fee_amount);
@@ -468,6 +508,45 @@ const updateMember = async (req, res) => {
     ) {
       admissionFeeStatus = Number(admissionFeeAmount) > 0 ? 'pending' : 'not_charged';
     }
+
+    // Ordinary profile edits may submit unchanged
+    // admission values for backward compatibility.
+    //
+    // Actual financial changes must be handled by
+    // dedicated admission billing operations.
+
+    if (!errors.length) {
+      const requestedAdmissionSnapshot = {
+        admission_fee_amount: admissionFeeAmount,
+        admission_fee_currency: admissionFeeCurrency,
+        admission_fee_status: admissionFeeStatus,
+      };
+
+      const waiverChanged =
+        admissionFeeWaived !==
+        (oldRow.admission_fee_status === 'waived');
+
+      if (
+        waiverChanged ||
+        !sameAdmissionSnapshot(
+          oldRow,
+          requestedAdmissionSnapshot
+        )
+      ) {
+        await connection.rollback();
+
+        transactionStarted = false;
+
+        return res.status(409).json({
+          success: false,
+          code: 'ADMISSION_BILLING_OPERATION_REQUIRED',
+          message: 'Admission fee changes must be processed through Admission Billing.',
+        });
+      }
+    }
+
+    // Preserve the authoritative compatibility status.
+    admissionFeeStatus = oldRow.admission_fee_status;
 
     if (errors.length) {
       await connection.rollback();

@@ -19,6 +19,7 @@ const CARD_TYPES = new Set([
 const TABLES = Object.freeze({
   membership: 'member_membership_payment_methods',
   program: 'member_program_payment_methods',
+  admission: 'member_admission_payment_methods',
 });
 
 const CARD_PERMISSION =

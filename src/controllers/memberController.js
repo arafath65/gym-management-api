@@ -34,6 +34,7 @@ const ALLOWED_FIELDS = new Set([
   'admission_fee_amount',
   'admission_fee_currency',
   'admission_fee_waived',
+  'admission_fee_mode',
 ]);
 
 const parsePositiveId = (value) => {
@@ -425,6 +426,18 @@ const createMember = async (req, res) => {
       errors.push('admission_fee_waived must be true or false.');
     }
 
+    // Admission permissions and configured fee rules
+    // are verified within the registration transaction.
+
+    // Waivers must become financial ledger transactions.
+    // Do not allow registration to erase an original fee.
+
+    if (admissionWaived === true) {
+      errors.push(
+        'Admission fee waivers must be processed through Admission Billing after registration.'
+      );
+    }
+
     const preferredBranchId =
       body.preferred_branch_id === undefined ||
       body.preferred_branch_id === null ||
@@ -767,6 +780,115 @@ const createMember = async (req, res) => {
     );
 
     const memberId = Number(insertResult.insertId);
+
+    const {
+      AdmissionBillingError,
+    } = require('../services/admissionBillingService');
+
+    const {
+      validateRegistrationAgainstSettings,
+    } = require('../services/admissionRegistrationService');
+
+    const {
+      billingReady,
+    } = require('../services/admissionBillingRollout');
+
+    try {
+      await validateRegistrationAgainstSettings(
+        connection,
+        organizationId,
+        {
+          mode: body.admission_fee_mode,
+
+          amount: admissionAmount,
+
+          currency: normalizedAdmissionCurrency,
+
+          permissions:
+            req.gymStaff?.permissions || [],
+
+          ready: billingReady,
+        }
+      );
+
+    } catch (admissionError) {
+      if (
+        admissionError instanceof AdmissionBillingError
+      ) {
+        await connection.rollback();
+
+        return res.status(
+          admissionError.statusCode
+        ).json({
+          success: false,
+
+          code: admissionError.code,
+
+          message: admissionError.message,
+        });
+      }
+
+      throw admissionError;
+    }
+
+    // Issue the admission invoice inside the existing
+    // member registration transaction.
+
+    if (admissionFeeStatus === 'pending') {
+      const {
+        issuePendingAdmissionInvoice,
+      } = require('../services/admissionInvoiceService');
+
+      const admissionInvoice =
+        await issuePendingAdmissionInvoice(
+          connection,
+          {
+            organizationId,
+            memberId,
+            userId,
+            source: 'registration',
+          }
+        );
+
+      const {
+        writeAuditLog: writeAdmissionAudit,
+      } = require('../services/gymAuditService');
+
+      await writeAdmissionAudit(
+        connection,
+        req,
+        { organizationId, branchId, userId },
+        {
+          action: 'MEMBER_ADMISSION_INVOICE_ISSUED',
+
+          entityType: 'member_admission_invoice',
+
+          entityId: admissionInvoice.invoice_id,
+
+          description:
+            'Issued one-time admission fee invoice during member registration.',
+
+          newValues: {
+            invoice_number:
+              admissionInvoice.invoice_number,
+
+            total_amount:
+              admissionInvoice.total_amount,
+
+            currency_code:
+              admissionInvoice.currency_code,
+
+            status: 'issued',
+          },
+
+          metadata: {
+            member_id: memberId,
+            registration_branch_id: branchId,
+            source: 'registration',
+          },
+        }
+      );
+    }
 
     const [createdRows] = await connection.query(
       `SELECT

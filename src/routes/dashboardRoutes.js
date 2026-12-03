@@ -40,4 +40,108 @@ router.put(
   setMembershipTarget
 );
 
+const {
+  getAdmissionFeeSettings,
+  updateAdmissionFeeSettings,
+  getAdmissionRegistrationConfig,
+} = require("../controllers/admissionFeeSettingsController");
+
+router.get(
+  "/admission-fees/settings",
+  requireGymPermission("admission_fees.settings.manage"),
+  getAdmissionFeeSettings
+);
+
+router.put(
+  "/admission-fees/settings",
+  requireGymPermission("admission_fees.settings.manage"),
+  updateAdmissionFeeSettings
+);
+
+const {
+  getAdmissionAccount,
+  listAdmissionPayments,
+  postAdmissionPayment,
+  postAdmissionRefund,
+  postAdmissionWaiver,
+  voidAdmissionPayment,
+  voidAdmissionRefund,
+  voidAdmissionWaiver,
+  listAdmissionAdjustments,
+  postManualAdmissionInvoice,
+  voidAdmissionInvoice,
+} = require("../controllers/admissionBillingController");
+
+router.get(
+  "/admission-fees/members/:memberId/account",
+  requireGymPermission("admission_fees.view"),
+  getAdmissionAccount
+);
+
+router.get(
+  "/admission-fees/members/:memberId/payments",
+  requireGymPermission("admission_fees.view"),
+  listAdmissionPayments
+);
+
+router.post(
+  "/admission-fees/members/:memberId/payments",
+  requireGymPermission("admission_fees.payments.receive"),
+  postAdmissionPayment
+);
+
+router.post(
+  "/admission-fees/members/:memberId/payments/:paymentId/refunds",
+  requireGymPermission("admission_fees.refunds.create"),
+  postAdmissionRefund
+);
+
+router.post(
+  "/admission-fees/members/:memberId/waivers",
+  requireGymPermission("admission_fees.waivers.create"),
+  postAdmissionWaiver
+);
+
+router.post(
+  "/admission-fees/members/:memberId/payments/:paymentId/void",
+  requireGymPermission("admission_fees.payments.void"),
+  voidAdmissionPayment
+);
+
+router.post(
+  "/admission-fees/members/:memberId/refunds/:refundId/void",
+  requireGymPermission("admission_fees.refunds.void"),
+  voidAdmissionRefund
+);
+
+router.post(
+  "/admission-fees/members/:memberId/waivers/:waiverId/void",
+  requireGymPermission("admission_fees.waivers.void"),
+  voidAdmissionWaiver
+);
+
+router.get(
+  "/admission-fees/members/:memberId/adjustments",
+  requireGymPermission("admission_fees.view"),
+  listAdmissionAdjustments
+);
+
+router.post(
+  "/admission-fees/members/:memberId/invoice",
+  requireGymPermission("admission_fees.invoices.create"),
+  postManualAdmissionInvoice
+);
+
+router.post(
+  "/admission-fees/members/:memberId/invoice/void",
+  requireGymPermission("admission_fees.invoices.void"),
+  voidAdmissionInvoice
+);
+
+router.get(
+  "/admission-fees/registration-config",
+  requireGymPermission("members.create"),
+  getAdmissionRegistrationConfig
+);
+
 module.exports = router;
