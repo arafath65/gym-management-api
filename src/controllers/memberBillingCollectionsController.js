@@ -206,6 +206,12 @@ const {
   getGrossPaymentMethodBreakdown,
 } = require('../services/paymentCollectionsService');
 
+const {
+  getCombinedVisibility,
+  loadCombinedCollectionsSummary,
+  loadAdmissionPaymentMethods,
+} = require('../services/combinedCollectionsService');
+
 const getCollectionsSummary = (req, res) => withAuditedRead(
   req,
   res,
@@ -396,8 +402,72 @@ const [invoiceRows] = await connection.query(
         )
       : null;
 
+    const combinedAccess = getCombinedVisibility(
+      req.gymStaff?.permissions
+    );
+
+    let combinedSummary;
+
+    try {
+      combinedSummary = await loadCombinedCollectionsSummary(
+        connection,
+        context,
+        [...currencies.values()],
+        req.gymStaff?.permissions
+      );
+    } catch (error) {
+      console.error(
+        'COMBINED_COLLECTIONS_FAILED:',
+        error.code || 'CALCULATION_ERROR'
+      );
+
+      combinedSummary = {
+        status: 'unavailable',
+        branch_id: context.branchId,
+        financial_totals: null,
+        metric_visibility: {
+          total_billed: false,
+          total_collected: false,
+          outstanding: false,
+        },
+      };
+    }
+
+    let admissionBreakdownStatus = 'restricted';
+    let admissionPaymentMethods = [];
+
+    if (
+      canCollected &&
+      combinedAccess.admission_payment_methods
+    ) {
+      try {
+        admissionPaymentMethods =
+          await loadAdmissionPaymentMethods(
+            connection,
+            context
+          );
+
+        admissionBreakdownStatus = 'available';
+      } catch (error) {
+        console.error(
+          'ADMISSION_PAYMENT_METHODS_FAILED:',
+          error.code || 'RECONCILIATION_ERROR'
+        );
+
+        admissionBreakdownStatus = 'unavailable';
+      }
+    }
+
     return {
-      gross_payment_method_breakdown: grossPaymentMethodBreakdown,
+      combined_financial_summary: combinedSummary,
+
+      gross_payment_method_breakdown:
+        grossPaymentMethodBreakdown === null
+          ? null
+          : [
+              ...grossPaymentMethodBreakdown,
+              ...admissionPaymentMethods,
+            ],
 
       payment_breakdown_scope: canCollected
         ? {
@@ -406,6 +476,12 @@ const [invoiceRows] = await connection.query(
             basis: 'gross_posted_payments',
             includes_memberships: true,
             includes_programs: canViewProgramCollections,
+
+            includes_admission:
+              admissionBreakdownStatus === 'available',
+
+            admission_status: admissionBreakdownStatus,
+
             refunds_deducted: false,
           }
         : null,
