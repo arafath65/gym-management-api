@@ -300,6 +300,128 @@ const getDuesConfig = (query = {}) => {
   };
 };
 
+const getAdjustmentConfig = (query = {}) => {
+  const allowedFilters = new Set([
+    "category",
+    "adjustment_type",
+    "branch_id",
+    "from",
+    "to",
+    "page",
+    "export_all"
+  ]);
+
+  for (const key of Object.keys(query)) {
+    if (!allowedFilters.has(key)) {
+      throw new ReportError(
+        400,
+        `Unsupported adjustment report filter: ${key}`
+      );
+    }
+  }
+
+  const category = query.category === undefined
+    ? "all"
+    : query.category;
+
+  const adjustmentType =
+    query.adjustment_type === undefined
+      ? "all"
+      : query.adjustment_type;
+
+  if (
+    typeof category !== "string" ||
+    ![
+      "all",
+      "admission",
+      "membership"
+    ].includes(category)
+  ) {
+    throw new ReportError(
+      400,
+      "Invalid adjustment billing category."
+    );
+  }
+
+  if (
+    typeof adjustmentType !== "string" ||
+    ![
+      "all",
+      "refund",
+      "waiver"
+    ].includes(adjustmentType)
+  ) {
+    throw new ReportError(
+      400,
+      "Invalid adjustment type."
+    );
+  }
+
+  const coverage = category === "all"
+    ? ["admission", "membership"]
+    : [category];
+
+  const adjustmentTypes = adjustmentType === "all"
+    ? ["refund", "waiver"]
+    : [adjustmentType];
+
+  const sources = [];
+  const permissions = new Set();
+
+  for (const name of coverage) {
+    for (const type of adjustmentTypes) {
+      if (name === "admission") {
+        sources.push(
+          type === "refund"
+            ? "admission_refund"
+            : "admission_waiver"
+        );
+
+        for (const permission of admissionReportPermissions) {
+          permissions.add(permission);
+        }
+      }
+
+      if (name === "membership") {
+        sources.push(type);
+
+        permissions.add(
+          type === "refund"
+            ? "member_billing.refunds.view"
+            : "member_billing.waivers.view"
+        );
+      }
+    }
+  }
+
+  return {
+    sources,
+
+    permissions: [...permissions],
+
+    group: `CONCAT(
+      category,
+      ' - ',
+      CASE
+        WHEN event_type = 'refund'
+        THEN 'Refunds'
+        ELSE 'Waivers'
+      END
+    )`,
+
+    snapshot: false,
+
+    filters: {
+      category,
+      adjustment_type: adjustmentType
+    },
+
+    coverage,
+
+    adjustmentTypes
+  };
+};
+
 const positiveId = (value) => {
   const id = Number(value);
   return Number.isSafeInteger(id) && id > 0 ? id : null;
@@ -596,14 +718,14 @@ const buildSource = (source, scope, period, report, canViewMembers, canViewStaff
       reference = "r.refund_number";
       currency = "r.currency_code";
 
-      amount = report === "refunds"
+      amount = ["refunds", "adjustments"].includes(report)
         ? "r.refund_amount"
         : "-r.refund_amount";
 
       category = "Admission Fees";
       kind = "refund";
 
-      detail = report === "refunds"
+      detail = ["refunds", "adjustments"].includes(report)
         ? "r.refund_method"
         : "CONCAT('Refund - ', r.refund_method)";
 
@@ -632,17 +754,40 @@ const buildSource = (source, scope, period, report, canViewMembers, canViewStaff
       reference = "r.refund_number";
       currency = "r.currency_code";
 
-      amount = report === "refunds"
+      amount = ["refunds", "adjustments"].includes(report)
         ? "r.refund_amount"
         : "-r.refund_amount";
 
       category = "Membership";
       kind = "refund";
-      detail = report === "refunds"
+      detail = ["refunds", "adjustments"].includes(report)
         ? "r.refund_method"
         : "'Refund'";
       staffId = "r.created_by_user_id";
       condition = "r.status = 'posted'";
+      break;
+
+    case "admission_waiver":
+      table = "member_admission_invoice_waivers";
+      alias = "w";
+
+      joins = `
+        INNER JOIN member_admission_invoices i
+          ON i.organization_id = w.organization_id
+         AND i.id = w.invoice_id
+         AND i.status = 'issued'
+      `;
+
+      memberId = "i.member_id";
+      date = "w.waiver_date";
+      reference = "w.waiver_number";
+      currency = "w.currency_code";
+      amount = "w.waiver_amount";
+      category = "Admission Fees";
+      kind = "waiver";
+      detail = "w.reason";
+      staffId = "w.created_by_user_id";
+      condition = "w.status = 'posted'";
       break;
 
     case "waiver":
@@ -1172,12 +1317,15 @@ const getFinancialReport = async (req, res) => {
 
     const isRevenueReport = report === "revenue";
     const isDuesReport = report === "dues";
+    const isAdjustmentReport = report === "adjustments";
 
     const config = isRevenueReport
       ? getRevenueConfig(req.query)
       : isDuesReport
         ? getDuesConfig(req.query)
-        : definitions.get(report);
+        : isAdjustmentReport
+          ? getAdjustmentConfig(req.query)
+          : definitions.get(report);
 
     if (!config) {
       throw new ReportError(404, "Report not found.");
@@ -1238,7 +1386,7 @@ const getFinancialReport = async (req, res) => {
 
     connection = await db.getConnection();
 
-    if (isRevenueReport || isDuesReport) {
+    if (isRevenueReport || isDuesReport || isAdjustmentReport) {
       await connection.query(
         "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"
       );
@@ -1265,6 +1413,8 @@ const getFinancialReport = async (req, res) => {
              THEN amount ELSE 0 END) AS gross_received,
          SUM(CASE WHEN event_type = 'refund'
              THEN ABS(amount) ELSE 0 END) AS refunds,
+         SUM(CASE WHEN event_type = 'waiver'
+             THEN amount ELSE 0 END) AS waived_amount,
          SUM(amount) AS total_amount
        FROM (${dataset}) events
        GROUP BY currency_code
@@ -1528,7 +1678,7 @@ const getFinancialReport = async (req, res) => {
         to: period.to,
         page,
 
-        ...(isRevenueReport || isDuesReport ? {
+        ...(isRevenueReport || isDuesReport || isAdjustmentReport ? {
           filters: config.filters,
           coverage: config.coverage
         } : {})
@@ -1547,6 +1697,25 @@ const getFinancialReport = async (req, res) => {
         branches: scope.branches
       },
       period,
+
+      ...(isAdjustmentReport ? {
+        report_filters: config.filters,
+
+        coverage: config.coverage,
+
+        adjustment_types: config.adjustmentTypes,
+
+        adjustment_basis: {
+          branch: "transaction_branch",
+          refunds: "posted_cash_refunds",
+          waivers: "posted_liability_reductions",
+          combined_total: "not_applicable"
+        },
+
+        unsupported_categories: [
+          "program"
+        ]
+      } : {}),
 
       ...(isDuesReport ? {
         report_filters: config.filters,
@@ -1579,7 +1748,14 @@ const getFinancialReport = async (req, res) => {
         record_count: Number(row.record_count),
         gross_received: String(row.gross_received),
         refunds: String(row.refunds),
-        total_amount: String(row.total_amount),
+
+        total_amount: isAdjustmentReport
+          ? null
+          : String(row.total_amount),
+
+        ...(isAdjustmentReport ? {
+          waived_amount: String(row.waived_amount)
+        } : {}),
 
         ...(report === "category" ? {
           membership_net: String(
@@ -1659,5 +1835,6 @@ module.exports = {
   parsePeriod,
   getRevenueConfig,
   getDuesConfig,
-  validateAdmissionDueLedger
+  validateAdmissionDueLedger,
+  getAdjustmentConfig
 };
