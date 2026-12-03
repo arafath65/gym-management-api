@@ -144,4 +144,14 @@ router.get(
   getAdmissionRegistrationConfig
 );
 
+const {
+  getAdmissionOutstanding,
+} = require("../controllers/admissionOutstandingController");
+
+router.get(
+  "/admission-fees/outstanding",
+  requireGymPermission("admission_fees.view"),
+  getAdmissionOutstanding
+);
+
 module.exports = router;
