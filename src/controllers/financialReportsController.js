@@ -208,6 +208,98 @@ const getRevenueConfig = (query = {}) => {
   };
 };
 
+const getDuesConfig = (query = {}) => {
+  const allowedFilters = new Set([
+    "category",
+    "branch_id",
+    "page",
+    "export_all"
+  ]);
+
+  for (const key of Object.keys(query)) {
+    if (!allowedFilters.has(key)) {
+      throw new ReportError(
+        400,
+        `Unsupported outstanding report filter: ${key}`
+      );
+    }
+  }
+
+  const category = query.category === undefined
+    ? "all"
+    : query.category;
+
+  const available = new Map([
+    ["admission", {
+      sources: ["admission_due"],
+      permissions: [
+        ...admissionReportPermissions
+      ]
+    }],
+
+    ["membership", {
+      sources: ["membership_due"],
+      permissions: [
+        "member_billing.invoices.view",
+        ...membershipNetPermissions,
+        "member_billing.waivers.view"
+      ]
+    }],
+
+    ["program", {
+      sources: ["program_due"],
+      permissions: [
+        "member_program_billing.invoices.view",
+        ...programPaymentPermissions
+      ]
+    }]
+  ]);
+
+  if (
+    typeof category !== "string" ||
+    (category !== "all" && !available.has(category))
+  ) {
+    throw new ReportError(
+      400,
+      "Invalid outstanding billing category."
+    );
+  }
+
+  const coverage = category === "all"
+    ? ["admission", "membership", "program"]
+    : [category];
+
+  const configs = coverage.map(
+    name => available.get(name)
+  );
+
+  return {
+    sources: configs.flatMap(
+      config => config.sources
+    ),
+
+    permissions: [
+      ...new Set([
+        "member_billing.dashboard.outstanding_collection.view",
+
+        ...configs.flatMap(
+          config => config.permissions
+        )
+      ])
+    ],
+
+    group: "category",
+
+    snapshot: true,
+
+    filters: {
+      category
+    },
+
+    coverage
+  };
+};
+
 const positiveId = (value) => {
   const id = Number(value);
   return Number.isSafeInteger(id) && id > 0 ? id : null;
@@ -307,6 +399,122 @@ const parsePeriod = (req, snapshot, report) => {
   }
 
   return { from, to };
+};
+
+const admissionGrossPaidSql = `
+  COALESCE((
+    SELECT SUM(p.amount)
+
+    FROM member_admission_payments p
+
+    WHERE p.organization_id = i.organization_id
+      AND p.invoice_id = i.id
+      AND p.status = 'posted'
+  ), 0.00)
+`;
+
+const admissionRefundedSql = `
+  COALESCE((
+    SELECT SUM(r.refund_amount)
+
+    FROM member_admission_refunds r
+
+    INNER JOIN member_admission_payments p
+      ON p.organization_id = r.organization_id
+     AND p.id = r.payment_id
+     AND p.status = 'posted'
+
+    WHERE p.organization_id = i.organization_id
+      AND p.invoice_id = i.id
+      AND r.status = 'posted'
+  ), 0.00)
+`;
+
+const admissionWaivedSql = `
+  COALESCE((
+    SELECT SUM(w.waiver_amount)
+
+    FROM member_admission_invoice_waivers w
+
+    WHERE w.organization_id = i.organization_id
+      AND w.invoice_id = i.id
+      AND w.status = 'posted'
+  ), 0.00)
+`;
+
+const admissionOutstandingSql = `
+  (
+    i.total_amount
+    - ${admissionGrossPaidSql}
+    + ${admissionRefundedSql}
+    - ${admissionWaivedSql}
+  )
+`;
+
+// Do not hide inconsistent admission ledger balances
+// by simply clamping negative amounts to zero.
+
+const validateAdmissionDueLedger = async (
+  connection,
+  scope
+) => {
+  if (
+    !positiveId(scope.organizationId) ||
+    !Array.isArray(scope.ids) ||
+    scope.ids.length === 0 ||
+    scope.ids.some(id => !positiveId(id)) ||
+    new Set(scope.ids.map(Number)).size !== scope.ids.length
+  ) {
+    throw new Error(
+      "Invalid admission outstanding scope."
+    );
+  }
+
+  const placeholders = scope.ids
+    .map(() => "?")
+    .join(", ");
+
+  const [rows] = await connection.query(
+    `SELECT COUNT(*) AS invalid_count
+
+     FROM member_admission_invoices i
+
+     WHERE i.organization_id = ?
+       AND i.branch_id IN (${placeholders})
+       AND i.status = 'issued'
+
+       AND (
+         i.total_amount <= 0
+
+         OR ${admissionGrossPaidSql}
+            < ${admissionRefundedSql}
+
+         OR ${admissionOutstandingSql} < 0
+
+         OR ${admissionGrossPaidSql} < 0
+
+         OR ${admissionRefundedSql} < 0
+
+         OR ${admissionWaivedSql} < 0
+       )`,
+    [
+      scope.organizationId,
+      ...scope.ids
+    ]
+  );
+
+  const invalidCount = Number(
+    rows[0]?.invalid_count
+  );
+
+  if (
+    !Number.isSafeInteger(invalidCount) ||
+    invalidCount !== 0
+  ) {
+    throw new Error(
+      "Admission outstanding ledger could not be reconciled."
+    );
+  }
 };
 
 const buildSource = (source, scope, period, report, canViewMembers, canViewStaff) => {
@@ -458,6 +666,27 @@ const buildSource = (source, scope, period, report, canViewMembers, canViewStaff
       detail = "w.reason";
       staffId = "w.created_by_user_id";
       condition = "w.status = 'posted'";
+      break;
+
+    case "admission_due":
+      table = "member_admission_invoices";
+      alias = "i";
+
+      memberId = "i.member_id";
+      date = "i.invoice_date";
+
+      reference = "i.invoice_number";
+      currency = "i.currency_code";
+
+      amount = admissionOutstandingSql;
+
+      category = "Admission Fees";
+      kind = "outstanding";
+
+      detail = "'Admission Fee'";
+
+      condition = "i.status = 'issued'";
+
       break;
 
     case "membership_due":
@@ -942,10 +1171,13 @@ const getFinancialReport = async (req, res) => {
     const report = req.params.report;
 
     const isRevenueReport = report === "revenue";
+    const isDuesReport = report === "dues";
 
     const config = isRevenueReport
       ? getRevenueConfig(req.query)
-      : definitions.get(report);
+      : isDuesReport
+        ? getDuesConfig(req.query)
+        : definitions.get(report);
 
     if (!config) {
       throw new ReportError(404, "Report not found.");
@@ -1005,8 +1237,25 @@ const getFinancialReport = async (req, res) => {
     `;
 
     connection = await db.getConnection();
+
+    if (isRevenueReport || isDuesReport) {
+      await connection.query(
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"
+      );
+    }
+
     await connection.beginTransaction();
     started = true;
+
+    if (
+      isDuesReport &&
+      config.sources.includes("admission_due")
+    ) {
+      await validateAdmissionDueLedger(
+        connection,
+        scope
+      );
+    }
 
     const [summaries] = await connection.query(
       `SELECT
@@ -1140,12 +1389,17 @@ const getFinancialReport = async (req, res) => {
     }));
 
     const isCollectionReport =
+      isRevenueReport ||
       ["daily", "monthly", "annual"].includes(report);
 
     let outstandingStatus = "restricted";
 
     if (isCollectionReport) {
-      const outstandingConfig = definitions.get("outstanding");
+      const outstandingConfig = isRevenueReport
+        ? getDuesConfig({
+            category: config.filters.category
+          })
+        : definitions.get("outstanding");
 
       const canViewOutstanding =
         outstandingConfig.permissions.every(
@@ -1154,6 +1408,17 @@ const getFinancialReport = async (req, res) => {
 
       if (canViewOutstanding) {
         try {
+          if (
+            outstandingConfig.sources.includes(
+              "admission_due"
+            )
+          ) {
+            await validateAdmissionDueLedger(
+              connection,
+              scope
+            );
+          }
+
           const outstandingSources =
             outstandingConfig.sources.map((source) =>
               buildSource(
@@ -1263,7 +1528,7 @@ const getFinancialReport = async (req, res) => {
         to: period.to,
         page,
 
-        ...(isRevenueReport ? {
+        ...(isRevenueReport || isDuesReport ? {
           filters: config.filters,
           coverage: config.coverage
         } : {})
@@ -1283,7 +1548,17 @@ const getFinancialReport = async (req, res) => {
       },
       period,
 
+      ...(isDuesReport ? {
+        report_filters: config.filters,
+        coverage: config.coverage,
+        balance_basis: "invoice_branch",
+        snapshot: true
+      } : {}),
+
       ...(isRevenueReport ? {
+        outstanding_status: outstandingStatus,
+        outstanding_basis: "invoice_branch",
+        outstanding_period: "current_snapshot",
         report_filters: config.filters,
         coverage: config.coverage,
         category_totals: revenueCategoryTotals,
@@ -1382,5 +1657,7 @@ module.exports = {
   buildPaymentMethodBreakdown,
   resolveScope,
   parsePeriod,
-  getRevenueConfig
+  getRevenueConfig,
+  getDuesConfig,
+  validateAdmissionDueLedger
 };
