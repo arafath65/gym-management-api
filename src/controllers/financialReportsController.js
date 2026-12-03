@@ -422,6 +422,159 @@ const getAdjustmentConfig = (query = {}) => {
   };
 };
 
+const getPerformanceConfig = (query = {}) => {
+  const allowedFilters = new Set([
+    "category",
+    "group_by",
+    "staff_id",
+    "branch_id",
+    "from",
+    "to",
+    "page",
+    "export_all"
+  ]);
+
+  for (const key of Object.keys(query)) {
+    if (!allowedFilters.has(key)) {
+      throw new ReportError(
+        400,
+        `Unsupported performance report filter: ${key}`
+      );
+    }
+  }
+
+  const category = query.category === undefined
+    ? "all"
+    : query.category;
+
+  const groupBy = query.group_by === undefined
+    ? "staff"
+    : query.group_by;
+
+  if (
+    typeof category !== "string" ||
+    ![
+      "all",
+      "admission",
+      "membership",
+      "program"
+    ].includes(category)
+  ) {
+    throw new ReportError(
+      400,
+      "Invalid performance billing category."
+    );
+  }
+
+  if (
+    typeof groupBy !== "string" ||
+    !["staff", "branch"].includes(groupBy)
+  ) {
+    throw new ReportError(
+      400,
+      "Invalid performance grouping."
+    );
+  }
+
+  let staffId = null;
+
+  if (query.staff_id !== undefined) {
+    if (
+      groupBy !== "staff" ||
+      typeof query.staff_id !== "string" ||
+      !/^[1-9]\d*$/.test(query.staff_id) ||
+      !positiveId(query.staff_id)
+    ) {
+      throw new ReportError(
+        400,
+        "Invalid performance staff filter."
+      );
+    }
+
+    staffId = Number(query.staff_id);
+  }
+
+  const coverage = category === "all"
+    ? ["admission", "membership", "program"]
+    : [category];
+
+  const sources = [];
+  const permissions = new Set();
+
+  for (const name of coverage) {
+    if (groupBy === "branch") {
+      const definition = definitions.get(name);
+
+      sources.push(...definition.sources);
+
+      for (const permission of definition.permissions) {
+        permissions.add(permission);
+      }
+
+      continue;
+    }
+
+    // Staff performance measures gross receipts.
+    // Refunds are deliberately excluded.
+
+    if (name === "admission") {
+      sources.push("admission");
+
+      for (const permission of admissionReportPermissions) {
+        permissions.add(permission);
+      }
+    }
+
+    if (name === "membership") {
+      sources.push("membership");
+
+      for (const permission of membershipPaymentPermissions) {
+        permissions.add(permission);
+      }
+    }
+
+    if (name === "program") {
+      sources.push("program");
+
+      for (const permission of programPaymentPermissions) {
+        permissions.add(permission);
+      }
+    }
+  }
+
+  if (groupBy === "staff") {
+    permissions.add("users.view");
+  }
+
+  const group = groupBy === "staff"
+    ? "CONCAT(staff_name, ' (#', COALESCE(staff_id, 0), ')')"
+    : "CONCAT(branch_name, ' (#', branch_id, ')')";
+
+  return {
+    sources: [...new Set(sources)],
+
+    permissions: [...permissions],
+
+    group,
+
+    snapshot: false,
+
+    staffId,
+
+    filters: {
+      category,
+      group_by: groupBy,
+      staff_id: staffId
+    },
+
+    coverage,
+
+    basis: groupBy === "staff"
+      ? "gross_receipts"
+      : "net_collections"
+  };
+};
+
 const positiveId = (value) => {
   const id = Number(value);
   return Number.isSafeInteger(id) && id > 0 ? id : null;
@@ -1308,6 +1461,88 @@ const buildPaymentMethodBreakdown = async (
   };
 };
 
+const loadPerformanceBreakdown = async (
+  connection,
+  config,
+  dataset,
+  params
+) => {
+  const staffMode =
+    config.filters.group_by === "staff";
+
+  const identity = staffMode
+    ? "staff_id"
+    : "branch_id";
+
+  const [rows] = await connection.query(
+    `SELECT
+       currency_code,
+
+       ${identity} AS group_id,
+
+       ${config.group} AS label,
+
+       category,
+
+       COUNT(*) AS record_count,
+
+       SUM(
+         CASE WHEN event_type = 'payment'
+         THEN amount ELSE 0 END
+       ) AS gross_received,
+
+       SUM(
+         CASE WHEN event_type = 'refund'
+         THEN ABS(amount) ELSE 0 END
+       ) AS refunds,
+
+       SUM(amount) AS collected_amount
+
+     FROM (${dataset}) events
+
+     GROUP BY
+       currency_code,
+       ${identity},
+       ${config.group},
+       category
+
+     ORDER BY
+       currency_code,
+       label,
+       category`,
+
+    params
+  );
+
+  return rows.map(row => ({
+    currency_code: row.currency_code,
+
+    group_id: row.group_id == null
+      ? null
+      : Number(row.group_id),
+
+    label: row.label,
+
+    category: row.category,
+
+    record_count: Number(row.record_count),
+
+    gross_received: String(row.gross_received),
+
+    refunds: staffMode
+      ? null
+      : String(row.refunds),
+
+    net_collected: staffMode
+      ? null
+      : String(row.collected_amount),
+
+    collected_amount: String(
+      row.collected_amount
+    )
+  }));
+};
+
 const getFinancialReport = async (req, res) => {
   let connection;
   let started = false;
@@ -1318,6 +1553,7 @@ const getFinancialReport = async (req, res) => {
     const isRevenueReport = report === "revenue";
     const isDuesReport = report === "dues";
     const isAdjustmentReport = report === "adjustments";
+    const isPerformanceReport = report === "performance";
 
     const config = isRevenueReport
       ? getRevenueConfig(req.query)
@@ -1325,7 +1561,9 @@ const getFinancialReport = async (req, res) => {
         ? getDuesConfig(req.query)
         : isAdjustmentReport
           ? getAdjustmentConfig(req.query)
-          : definitions.get(report);
+          : isPerformanceReport
+            ? getPerformanceConfig(req.query)
+            : definitions.get(report);
 
     if (!config) {
       throw new ReportError(404, "Report not found.");
@@ -1378,15 +1616,37 @@ const getFinancialReport = async (req, res) => {
     const union = sources.map((s) => s.sql).join("\nUNION ALL\n");
     const params = sources.flatMap((s) => s.params);
 
+    const conditions = [];
+
+    if (config.snapshot) {
+      conditions.push("amount > 0");
+    }
+
+    if (
+      isPerformanceReport &&
+      config.staffId !== null
+    ) {
+      conditions.push("staff_id = ?");
+
+      params.push(config.staffId);
+    }
+
     const dataset = `
       SELECT *
       FROM (${union}) raw_events
-      ${config.snapshot ? "WHERE amount > 0" : ""}
+      ${conditions.length
+        ? "WHERE " + conditions.join(" AND ")
+        : ""}
     `;
 
     connection = await db.getConnection();
 
-    if (isRevenueReport || isDuesReport || isAdjustmentReport) {
+    if (
+      isRevenueReport ||
+      isDuesReport ||
+      isAdjustmentReport ||
+      isPerformanceReport
+    ) {
       await connection.query(
         "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"
       );
@@ -1534,6 +1794,18 @@ const getFinancialReport = async (req, res) => {
       );
     }
 
+    let performanceBreakdown = null;
+
+    if (isPerformanceReport) {
+      performanceBreakdown =
+        await loadPerformanceBreakdown(
+          connection,
+          config,
+          dataset,
+          params
+        );
+    }
+
     const reportSummaries = summaries.map((row) => ({
       ...row
     }));
@@ -1678,7 +1950,10 @@ const getFinancialReport = async (req, res) => {
         to: period.to,
         page,
 
-        ...(isRevenueReport || isDuesReport || isAdjustmentReport ? {
+        ...(isRevenueReport ||
+            isDuesReport ||
+            isAdjustmentReport ||
+            isPerformanceReport ? {
           filters: config.filters,
           coverage: config.coverage
         } : {})
@@ -1697,6 +1972,27 @@ const getFinancialReport = async (req, res) => {
         branches: scope.branches
       },
       period,
+
+      ...(isPerformanceReport ? {
+        report_filters: config.filters,
+
+        coverage: config.coverage,
+
+        performance_basis: config.basis,
+
+        performance_breakdown: performanceBreakdown,
+
+        attribution: {
+          branch: "transaction_branch",
+
+          staff: config.filters.group_by === "staff"
+            ? "receiving_staff"
+            : null,
+
+          refunds_included:
+            config.filters.group_by === "branch"
+        }
+      } : {}),
 
       ...(isAdjustmentReport ? {
         report_filters: config.filters,
@@ -1836,5 +2132,7 @@ module.exports = {
   getRevenueConfig,
   getDuesConfig,
   validateAdmissionDueLedger,
-  getAdjustmentConfig
+  getAdjustmentConfig,
+  getPerformanceConfig,
+  loadPerformanceBreakdown
 };
