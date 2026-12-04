@@ -62,6 +62,8 @@ const {
   getAdmissionAccount,
   listAdmissionPayments,
   postAdmissionPayment,
+  checkSavedAdmissionPayment,
+  checkSavedAdmissionAdjustment,
   postAdmissionRefund,
   postAdmissionWaiver,
   voidAdmissionPayment,
@@ -88,6 +90,16 @@ router.post(
   "/admission-fees/members/:memberId/payments",
   requireGymPermission("admission_fees.payments.receive"),
   postAdmissionPayment
+);
+
+// Although POST is used to carry the original request
+// securely in the body, this endpoint performs no writes.
+
+router.post(
+  "/admission-fees/members/:memberId/payments/check",
+  requireGymPermission("admission_fees.view"),
+  requireGymPermission("admission_fees.payments.receive"),
+  checkSavedAdmissionPayment
 );
 
 router.post(
@@ -118,6 +130,12 @@ router.post(
   "/admission-fees/members/:memberId/waivers/:waiverId/void",
   requireGymPermission("admission_fees.waivers.void"),
   voidAdmissionWaiver
+);
+
+router.post(
+  "/admission-fees/members/:memberId/adjustments/check",
+  requireGymPermission("admission_fees.view"),
+  checkSavedAdmissionAdjustment
 );
 
 router.get(

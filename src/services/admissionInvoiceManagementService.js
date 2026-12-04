@@ -506,10 +506,191 @@ const manageAdmissionInvoice = async (
   };
 };
 
+const loadInvoiceManagementState = async (
+  connection,
+  context,
+  account,
+  ready
+) => {
+  if (
+    !positiveId(context.organizationId) ||
+    !positiveId(context.memberId) ||
+    !positiveId(context.branchId) ||
+    !Array.isArray(context.permissions) ||
+    !context.authorizedBranches?.has(
+      String(context.branchId)
+    ) ||
+    String(account.member_id) !==
+      String(context.memberId)
+  ) {
+    throw new Error(
+      "Invalid admission invoice eligibility context."
+    );
+  }
+
+  const sameBranch =
+    String(account.branch_id) ===
+    String(context.branchId);
+
+  const state = {
+    can_create: false,
+    can_void: false,
+
+    same_branch: sameBranch,
+
+    has_transaction_history: false,
+
+    void_reason: null,
+    voided_at: null,
+
+    create_block_reason: null,
+    void_block_reason: null,
+  };
+
+  // A new invoice may be created only for
+  // a genuinely uncharged legacy account.
+
+  if (!account.invoice_id) {
+    const uncharged =
+      account.ledger_state === "not_charged" &&
+      account.payment_status === "not_charged" &&
+      account.legacy_status === "not_charged" &&
+      moneyToCents(
+        account.legacy_recorded_amount
+      ) === 0n;
+
+    state.can_create =
+      ready === true &&
+      sameBranch &&
+      uncharged &&
+      context.permissions.includes(
+        PERMISSIONS.create
+      );
+
+    state.create_block_reason =
+      state.can_create
+        ? null
+        : !ready
+          ? "billing_disabled"
+          : !sameBranch
+            ? "different_branch"
+            : !uncharged
+              ? "legacy_review_required"
+              : "permission_required";
+
+    state.void_block_reason = "no_invoice";
+
+    return state;
+  }
+
+  // Read the original invoice together with
+  // all transaction history, including voided
+  // payments and voided waivers.
+
+  const [rows] = await connection.query(
+    `SELECT
+       i.status,
+
+       i.void_reason,
+
+       DATE_FORMAT(
+         i.voided_at,
+         '%Y-%m-%d %H:%i:%s'
+       ) AS voided_at,
+
+       EXISTS (
+         SELECT 1
+         FROM member_admission_payments p
+         WHERE p.organization_id = i.organization_id
+           AND p.invoice_id = i.id
+       ) AS has_payments,
+
+       EXISTS (
+         SELECT 1
+         FROM member_admission_invoice_waivers w
+         WHERE w.organization_id = i.organization_id
+           AND w.invoice_id = i.id
+       ) AS has_waivers
+
+     FROM member_admission_invoices i
+
+     WHERE i.organization_id = ?
+       AND i.member_id = ?
+       AND i.id = ?
+       AND i.branch_id = ?
+
+     LIMIT 1`,
+
+    [
+      context.organizationId,
+      context.memberId,
+      account.invoice_id,
+      account.branch_id,
+    ]
+  );
+
+  if (
+    rows.length !== 1 ||
+    rows[0].status !== account.invoice_status ||
+    !["0", "1"].includes(
+      String(rows[0].has_payments)
+    ) ||
+    !["0", "1"].includes(
+      String(rows[0].has_waivers)
+    )
+  ) {
+    throw new Error(
+      "Admission invoice eligibility could not be verified."
+    );
+  }
+
+  const invoice = rows[0];
+
+  state.has_transaction_history =
+    Number(invoice.has_payments) === 1 ||
+    Number(invoice.has_waivers) === 1;
+
+  state.void_reason =
+    invoice.void_reason ?? null;
+
+  state.voided_at =
+    invoice.voided_at ?? null;
+
+  state.create_block_reason =
+    "invoice_already_exists";
+
+  state.can_void =
+    ready === true &&
+    sameBranch &&
+    invoice.status === "issued" &&
+    !state.has_transaction_history &&
+    context.permissions.includes(
+      PERMISSIONS.void
+    );
+
+  state.void_block_reason =
+    state.can_void
+      ? null
+      : invoice.status === "void"
+        ? "already_void"
+        : state.has_transaction_history
+          ? "transaction_history_exists"
+          : !ready
+            ? "billing_disabled"
+            : !sameBranch
+              ? "different_branch"
+              : invoice.status !== "issued"
+                ? "invoice_not_issued"
+                : "permission_required";
+
+  return state;
+};
+
 module.exports = {
   PERMISSIONS,
   validateInvoiceRequest,
   assertManualInvoiceAllowed,
   assertInvoiceVoidAllowed,
+  loadInvoiceManagementState,
   manageAdmissionInvoice,
 };

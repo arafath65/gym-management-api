@@ -86,6 +86,7 @@ const requireReceiptBrandingPermission = (req, res, next) => {
     'member_billing.payments.receive',
     'member_program_billing.payments.view',
     'member_program_billing.payments.receive',
+    'admission_fees.view',
   ];
 
   if (allowed.some(permission => permissions.includes(permission))) {

@@ -15,7 +15,12 @@ const {
 
 const {
   receiveAdmissionPayment,
+  verifySavedAdmissionPayment,
 } = require("../services/admissionPaymentService");
+
+const {
+  loadSettings,
+} = require("./admissionFeeSettingsController");
 
 const {
   loadPaymentMethods,
@@ -184,12 +189,38 @@ const getAuthorizedAccount = async (
 // ==========================================
 
 const getAdmissionAccount = async (req, res) => {
+  let connection;
+  let transactionStarted = false;
+
   try {
     const context = getContext(req);
 
+    connection = await db.getConnection();
+
+    await connection.query(
+      "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"
+    );
+
+    await connection.query("START TRANSACTION READ ONLY");
+
+    transactionStarted = true;
+
     const account = await getAuthorizedAccount(
-      db,
+      connection,
       context
+    );
+
+    const invoiceManagement =
+      await loadInvoiceManagementState(
+        connection,
+        context,
+        account,
+        billingReady
+      );
+
+    const settings = await loadSettings(
+      connection,
+      context.organizationId
     );
 
     const canCollect =
@@ -208,10 +239,20 @@ const getAdmissionAccount = async (req, res) => {
         account.outstanding_amount
       ) > 0n;
 
+    await connection.commit();
+
+    transactionStarted = false;
+
     return res.json({
       success: true,
 
       account,
+
+      invoice_management:
+        invoiceManagement,
+
+      allow_partial_payments:
+        settings.allow_partial_payments,
 
       billing_ready: billingReady,
 
@@ -223,7 +264,23 @@ const getAdmissionAccount = async (req, res) => {
     });
 
   } catch (error) {
+    if (connection && transactionStarted) {
+      try {
+        await connection.rollback();
+      } catch (rollbackError) {
+        console.error(
+          "ADMISSION_ACCOUNT_ROLLBACK_ERROR:",
+          rollbackError.message
+        );
+      }
+    }
+
     return handleError(res, error);
+
+  } finally {
+    if (connection) {
+      connection.release();
+    }
   }
 };
 
@@ -624,6 +681,204 @@ const createPaymentHandler = ({
   };
 };
 
+const {
+  verifySavedAdjustment,
+} = require("../services/admissionAdjustmentRecoveryService");
+
+const checkSavedAdmissionAdjustment = async (
+  req,
+  res
+) => {
+  let connection;
+  let started = false;
+
+  try {
+    const context = getContext(req);
+
+    if (!context.permissions.includes("admission_fees.view")) {
+      fail(
+        403,
+        "ADMISSION_VIEW_PERMISSION_REQUIRED",
+        "Admission account access is required."
+      );
+    }
+
+    connection = await db.getConnection();
+
+    await connection.query(
+      "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"
+    );
+
+    await connection.query("START TRANSACTION READ ONLY");
+
+    started = true;
+
+    const account =
+      await getAuthorizedAccount(
+        connection,
+        context
+      );
+
+    const recovery =
+      await verifySavedAdjustment(
+        connection,
+        context,
+        req.body,
+        account
+      );
+
+    await connection.commit();
+
+    started = false;
+
+    return res.json({
+      success: true,
+      ...recovery,
+    });
+
+  } catch (error) {
+    if (connection && started) {
+      try {
+        await connection.rollback();
+      } catch (rollbackError) {
+        console.error(
+          "ADMISSION_ADJUSTMENT_RECOVERY_ROLLBACK:",
+          rollbackError.message
+        );
+      }
+    }
+
+    return handleError(res, error);
+
+  } finally {
+    if (connection) {
+      connection.release();
+    }
+  }
+};
+
+const checkSavedAdmissionPayment = async (
+  req,
+  res
+) => {
+  let connection;
+  let transactionStarted = false;
+
+  try {
+    const context = getContext(req);
+
+    if (
+      !context.permissions.includes(
+        "admission_fees.view"
+      ) ||
+      !context.permissions.includes(
+        "admission_fees.payments.receive"
+      )
+    ) {
+      fail(
+        403,
+        "ADMISSION_RECOVERY_PERMISSION_REQUIRED",
+        "You do not have permission to verify admission payments."
+      );
+    }
+
+    // Read-only recovery remains available even
+    // when admission billing mutations are disabled.
+
+    connection = await db.getConnection();
+
+    await connection.query(
+      "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"
+    );
+
+    await connection.query("START TRANSACTION READ ONLY");
+
+    transactionStarted = true;
+
+    const account =
+      await getAuthorizedAccount(
+        connection,
+        context
+      );
+
+    const verification =
+      await verifySavedAdmissionPayment(
+        connection,
+        req.gymStaff,
+        context.memberId,
+        req.body,
+        account
+      );
+
+    let payment = null;
+
+    if (verification.payment_id !== null) {
+      payment = await loadAdmissionPayment(
+        connection,
+        context.organizationId,
+        context.memberId,
+        verification.payment_id
+      );
+
+      if (
+        payment.status !==
+          verification.recovery_status ||
+
+        String(payment.branch_id) !==
+          String(context.branchId) ||
+
+        String(payment.invoice_id) !==
+          String(account.invoice_id)
+      ) {
+        throw new Error(
+          "Saved admission payment verification failed."
+        );
+      }
+    }
+
+    await connection.commit();
+
+    transactionStarted = false;
+
+    return res.json({
+      success: true,
+
+      organization_id: String(context.organizationId),
+      member_id: String(context.memberId),
+      branch_id: String(context.branchId),
+
+      recovery_status:
+        verification.recovery_status,
+
+      idempotency_key:
+        verification.idempotency_key,
+
+      payment,
+
+      account,
+    });
+
+  } catch (error) {
+    if (connection && transactionStarted) {
+      try {
+        await connection.rollback();
+      } catch (rollbackError) {
+        console.error(
+          "ADMISSION_RECOVERY_ROLLBACK_ERROR:",
+          rollbackError.message
+        );
+      }
+    }
+
+    return handleError(res, error);
+
+  } finally {
+    if (connection) {
+      connection.release();
+    }
+  }
+};
+
 const postAdmissionPayment =
   createPaymentHandler();
 
@@ -1001,6 +1256,7 @@ const listAdmissionAdjustments = async (
 
 const {
   PERMISSIONS: INVOICE_PERMISSIONS,
+  loadInvoiceManagementState,
   manageAdmissionInvoice,
 } = require("../services/admissionInvoiceManagementService");
 
@@ -1163,6 +1419,8 @@ module.exports = {
   getAdmissionAccount,
   listAdmissionPayments,
   postAdmissionPayment,
+  checkSavedAdmissionPayment,
+  checkSavedAdmissionAdjustment,
   createPaymentHandler,
   loadAdmissionPayment,
   postAdmissionRefund,

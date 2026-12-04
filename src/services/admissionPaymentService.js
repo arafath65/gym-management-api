@@ -679,6 +679,178 @@ const receiveAdmissionPayment = async (
   };
 };
 
+const verifySavedAdmissionPayment = async (
+  connection,
+  staff,
+  memberId,
+  body,
+  account,
+  {
+    loadMethods = loadPaymentMethods,
+  } = {}
+) => {
+  const context = getPaymentContext(
+    staff,
+    memberId
+  );
+
+  if (
+    !context.permissions.includes(
+      "admission_fees.view"
+    )
+  ) {
+    fail(
+      403,
+      "ADMISSION_VIEW_PERMISSION_REQUIRED",
+      "Admission account access is required."
+    );
+  }
+
+  const input = validatePaymentRequest(
+    body,
+    context.permissions
+  );
+
+  if (
+    !account ||
+    String(account.member_id) !==
+      String(context.memberId)
+  ) {
+    fail(
+      404,
+      "ADMISSION_MEMBER_NOT_FOUND",
+      "Admission account was not found."
+    );
+  }
+
+  assertCollectionBranch(
+    context,
+    account.branch_id
+  );
+
+  // This operation never inserts, updates,
+  // deletes or voids any financial records.
+
+  const [rows] = await connection.query(
+    `SELECT
+       CAST(id AS CHAR) AS payment_id,
+
+       CAST(invoice_id AS CHAR) AS invoice_id,
+
+       CAST(payer_member_id AS CHAR) AS member_id,
+
+       CAST(branch_id AS CHAR) AS branch_id,
+
+       CAST(amount AS CHAR) AS amount,
+
+       currency_code,
+
+       notes,
+
+       status
+
+     FROM member_admission_payments
+
+     WHERE organization_id = ?
+       AND idempotency_key = ?
+
+     LIMIT 2`,
+
+    [
+      context.organizationId,
+      input.idempotencyKey,
+    ]
+  );
+
+  if (rows.length === 0) {
+    return {
+      recovery_status: "not_found",
+
+      idempotency_key:
+        input.idempotencyKey,
+
+      payment_id: null,
+    };
+  }
+
+  if (rows.length !== 1) {
+    throw new Error(
+      "Duplicate admission payment request identity."
+    );
+  }
+
+  const payment = rows[0];
+
+  const sameRequest =
+    String(payment.invoice_id) ===
+      String(account.invoice_id) &&
+
+    String(payment.member_id) ===
+      String(context.memberId) &&
+
+    String(payment.branch_id) ===
+      String(context.branchId) &&
+
+    payment.currency_code ===
+      account.currency_code &&
+
+    moneyToCents(payment.amount) ===
+      input.amountCents &&
+
+    (payment.notes || null) ===
+      input.notes;
+
+  if (!sameRequest) {
+    fail(
+      409,
+      "ADMISSION_IDEMPOTENCY_CONFLICT",
+      "The saved request does not match the existing payment."
+    );
+  }
+
+  const originalMethods =
+    await loadMethods(
+      connection,
+      "admission",
+      context.organizationId,
+      payment.payment_id
+    );
+
+  if (
+    !samePaymentMethods(
+      originalMethods,
+      input.methods
+    )
+  ) {
+    fail(
+      409,
+      "ADMISSION_IDEMPOTENCY_CONFLICT",
+      "The saved payment methods do not match."
+    );
+  }
+
+  if (
+    !["posted", "voided"].includes(
+      payment.status
+    )
+  ) {
+    throw new Error(
+      "Unsupported saved admission payment status."
+    );
+  }
+
+  return {
+    recovery_status:
+      payment.status,
+
+    idempotency_key:
+      input.idempotencyKey,
+
+    payment_id:
+      String(payment.payment_id),
+  };
+};
+
 module.exports = {
   getPaymentContext,
   validatePaymentRequest,
@@ -686,4 +858,5 @@ module.exports = {
   assertCollectionBranch,
   compatibilityStatus,
   receiveAdmissionPayment,
+  verifySavedAdmissionPayment,
 };

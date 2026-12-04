@@ -193,7 +193,7 @@ const buildOutstandingQuery = (
       options.search
     );
 
-    if (phone.length >= 3) {
+    if (context.canViewContacts === true && phone.length >= 3) {
       conditions.push(
         "m.phone_primary_normalized LIKE ?",
         "m.phone_secondary_normalized LIKE ?"
@@ -202,9 +202,9 @@ const buildOutstandingQuery = (
       params.push(`%${phone}%`, `%${phone}%`);
     }
 
-    const nic = parseSriLankanNic(
-      options.search
-    );
+    const nic = context.canViewContacts === true
+      ? parseSriLankanNic(options.search)
+      : null;
 
     if (nic) {
       conditions.push(
