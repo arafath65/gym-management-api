@@ -1501,11 +1501,7 @@ const getMembershipPaymentReceipt = async (
   };
 };
 
-const receiveMembershipPayment = async (req, res) => {
-  let connection;
-  let transactionStarted = false;
-
-  try {
+const prepareMembershipPayment = (req) => {
     const context = getMembershipPaymentContext(req);
     const body = req.body || {};
 
@@ -1578,9 +1574,33 @@ const receiveMembershipPayment = async (req, res) => {
     const notes = normalizeOptionalText(body.notes, 'notes', 500);
     const idempotencyKey = normalizeIdempotencyKey(body.idempotency_key);
 
-    connection = await db.getConnection();
-    await connection.beginTransaction();
-    transactionStarted = true;
+  return {
+    context,
+    amount,
+    paymentMethods,
+    paymentMethod,
+    paymentReference,
+    notes,
+    idempotencyKey,
+  };
+};
+
+const executeMembershipPayment = async (
+  connection,
+  req,
+  prepared = prepareMembershipPayment(req)
+) => {
+  const {
+    context,
+    amount,
+    paymentMethods,
+    paymentMethod,
+    paymentReference,
+    notes,
+    idempotencyKey,
+  } = prepared;
+
+
 
     // Serialize all payment writes for this membership. The existing
     // single-invoice payment endpoint takes the same membership lock.
@@ -1675,16 +1695,14 @@ const receiveMembershipPayment = async (req, res) => {
         });
       }
 
-      await connection.commit();
-      transactionStarted = false;
-      return res.status(200).json({
+      return { status: 200, body: {
         success: true,
         message: 'This payment was already processed.',
         idempotent_replay: true,
         payment: receipt,
         allocations: receipt.allocations,
         invoice_balances: invoiceBalances,
-      });
+      } };
     }
 
     // Lock every issued invoice in chronological order. Balances are
@@ -1935,17 +1953,38 @@ const receiveMembershipPayment = async (req, res) => {
       paymentId
     );
 
-    await connection.commit();
-    transactionStarted = false;
 
-    return res.status(201).json({
+    return { status: 201, body: {
       success: true,
       message: 'Membership payment received and allocated oldest-first.',
       idempotent_replay: false,
       payment: receipt,
       allocations: receipt.allocations,
       invoice_balances: updatedInvoiceBalances,
-    });
+    } };
+};
+
+const receiveMembershipPayment = async (req, res) => {
+  let connection;
+  let transactionStarted = false;
+
+  try {
+    const prepared = prepareMembershipPayment(req);
+
+    connection = await db.getConnection();
+    await connection.beginTransaction();
+    transactionStarted = true;
+
+    const result = await executeMembershipPayment(
+      connection,
+      req,
+      prepared
+    );
+
+    await connection.commit();
+    transactionStarted = false;
+
+    return res.status(result.status).json(result.body);
   } catch (error) {
     if (connection && transactionStarted) {
       try {
@@ -1970,6 +2009,7 @@ const receiveMembershipPayment = async (req, res) => {
 };
 
 module.exports = {
+  executeMembershipPayment,
   listMemberInvoicePayments,
   receiveMemberInvoicePayment,
   receiveMembershipPayment,

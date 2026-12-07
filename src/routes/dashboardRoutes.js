@@ -172,4 +172,34 @@ router.get(
   getAdmissionOutstanding
 );
 
+const {
+  receiveCombinedPayment,
+  checkSavedCombinedPayment,
+  cancelSavedCombinedPayment,
+} = require("../controllers/combinedCheckoutController");
+
+// Device and Gym Staff authentication is enforced
+// by the existing dashboard router middleware.
+// Each operation also checks its category permissions.
+
+router.post(
+  "/combined-payments/members/:memberId",
+  receiveCombinedPayment
+);
+
+router.post(
+  "/combined-payments/members/:memberId/check",
+  checkSavedCombinedPayment
+);
+
+router.post(
+  "/combined-payments/members/:memberId/cancel",
+  cancelSavedCombinedPayment
+);
+
+const { memberCheckoutHandler } = require("../controllers/combinedCheckoutController");
+router.post("/member-checkout/members/:memberId", memberCheckoutHandler("receive"));
+router.post("/member-checkout/members/:memberId/check", memberCheckoutHandler("check"));
+router.post("/member-checkout/members/:memberId/cancel", memberCheckoutHandler("cancel"));
+
 module.exports = router;

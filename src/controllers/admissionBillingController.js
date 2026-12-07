@@ -503,53 +503,16 @@ const listAdmissionPayments = async (
 // Dependencies are injectable for unit testing.
 // Production uses the real database and services.
 
-const createPaymentHandler = ({
-  pool = db,
-  receive = receiveAdmissionPayment,
-  audit = writeAuditLog,
-  loadReceipt = loadAdmissionPayment,
-  ready = billingReady,
-} = {}) => {
-  return async (req, res) => {
-    let connection;
-    let transactionStarted = false;
-
-    try {
-      const context = getContext(req);
-
-      if (
-        !context.permissions.includes(
-          "admission_fees.payments.receive"
-        )
-      ) {
-        fail(
-          403,
-          "ADMISSION_PAYMENT_PERMISSION_REQUIRED",
-          "You do not have permission to receive admission fees."
-        );
-      }
-
-      if (!ready) {
-        fail(
-          409,
-          "ADMISSION_BILLING_NOT_READY",
-          "Admission payment collection is not enabled yet."
-        );
-      }
-
-      connection = await pool.getConnection();
-
-      // A fresh consistent read is required after
-      // acquiring the member and invoice row locks.
-
-      await connection.query(
-        "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"
-      );
-
-      await connection.beginTransaction();
-
-      transactionStarted = true;
-
+const executeAdmissionPayment = async (
+  connection,
+  req,
+  context,
+  {
+    receive = receiveAdmissionPayment,
+    audit = writeAuditLog,
+    loadReceipt = loadAdmissionPayment,
+  } = {}
+) => {
       const result = await receive(
         connection,
         req.gymStaff,
@@ -637,6 +600,68 @@ const createPaymentHandler = ({
           }
         );
       }
+
+  return { result, payment };
+};
+
+const createPaymentHandler = ({
+  pool = db,
+  receive = receiveAdmissionPayment,
+  audit = writeAuditLog,
+  loadReceipt = loadAdmissionPayment,
+  ready = billingReady,
+} = {}) => {
+  return async (req, res) => {
+    let connection;
+    let transactionStarted = false;
+
+    try {
+      const context = getContext(req);
+
+      if (
+        !context.permissions.includes(
+          "admission_fees.payments.receive"
+        )
+      ) {
+        fail(
+          403,
+          "ADMISSION_PAYMENT_PERMISSION_REQUIRED",
+          "You do not have permission to receive admission fees."
+        );
+      }
+
+      if (!ready) {
+        fail(
+          409,
+          "ADMISSION_BILLING_NOT_READY",
+          "Admission payment collection is not enabled yet."
+        );
+      }
+
+      connection = await pool.getConnection();
+
+      // A fresh consistent read is required after
+      // acquiring the member and invoice row locks.
+
+      await connection.query(
+        "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"
+      );
+
+      await connection.beginTransaction();
+
+      transactionStarted = true;
+
+      const { result, payment } =
+        await executeAdmissionPayment(
+          connection,
+          req,
+          context,
+          {
+            receive,
+            audit,
+            loadReceipt,
+          }
+        );
 
       await connection.commit();
 
@@ -1416,6 +1441,7 @@ const voidAdmissionInvoice =
   createInvoiceManagementHandler("void");
 
 module.exports = {
+  executeAdmissionPayment,
   getAdmissionAccount,
   listAdmissionPayments,
   postAdmissionPayment,

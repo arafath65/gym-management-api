@@ -598,11 +598,7 @@ const listProgramInvoicePayments = async (req, res) => {
 };
 
 // POST .../:assignmentId/invoice/payments
-const receiveProgramInvoicePayment = async (req, res) => {
-  let connection;
-  let transactionStarted = false;
-
-  try {
+const prepareProgramPayment = (req) => {
     const context = getContext(req);
     const body = req.body || {};
 
@@ -675,9 +671,33 @@ const receiveProgramInvoicePayment = async (req, res) => {
     const notes = normalizeText(body.notes, 'notes', 500);
     const idempotencyKey = parseIdempotencyKey(body.idempotency_key);
 
-    connection = await db.getConnection();
-    await connection.beginTransaction();
-    transactionStarted = true;
+  return {
+    context,
+    amount,
+    paymentMethods,
+    paymentMethod,
+    paymentReference,
+    notes,
+    idempotencyKey,
+  };
+};
+
+const executeProgramPayment = async (
+  connection,
+  req,
+  prepared = prepareProgramPayment(req)
+) => {
+  const {
+    context,
+    amount,
+    paymentMethods,
+    paymentMethod,
+    paymentReference,
+    notes,
+    idempotencyKey,
+  } = prepared;
+
+
 
     // Lock the assignment and invoice so concurrent installment
     // payments cannot over-collect the same outstanding balance.
@@ -754,16 +774,14 @@ const receiveProgramInvoicePayment = async (req, res) => {
         context
       );
 
-      await connection.commit();
-      transactionStarted = false;
 
-      return res.status(200).json({
+      return { status: 200, body: {
         success: true,
         message: 'This program payment was already processed.',
         idempotent_replay: true,
         payment: receipt,
         invoice: serializeInvoice(updatedInvoice),
-      });
+      } };
     }
 
     if (invoiceRow.status !== 'issued') {
@@ -900,16 +918,37 @@ const receiveProgramInvoicePayment = async (req, res) => {
       context
     );
 
-    await connection.commit();
-    transactionStarted = false;
 
-    return res.status(201).json({
+    return { status: 201, body: {
       success: true,
       message: 'Program installment payment received successfully.',
       idempotent_replay: false,
       payment: receipt,
       invoice: serializeInvoice(updatedInvoice),
-    });
+    } };
+};
+
+const receiveProgramInvoicePayment = async (req, res) => {
+  let connection;
+  let transactionStarted = false;
+
+  try {
+    const prepared = prepareProgramPayment(req);
+
+    connection = await db.getConnection();
+    await connection.beginTransaction();
+    transactionStarted = true;
+
+    const result = await executeProgramPayment(
+      connection,
+      req,
+      prepared
+    );
+
+    await connection.commit();
+    transactionStarted = false;
+
+    return res.status(result.status).json(result.body);
   } catch (error) {
     if (connection && transactionStarted) {
       try {
@@ -1098,6 +1137,7 @@ const voidProgramInvoicePayment = async (req, res) => {
 };
 
 module.exports = {
+  executeProgramPayment,
   getProgramInvoice,
   listProgramInvoicePayments,
   receiveProgramInvoicePayment,
