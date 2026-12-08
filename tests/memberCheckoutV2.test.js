@@ -44,7 +44,13 @@ function fixture(failAt) {
     },
   };
   function worker(category) {
-    return async (_, request) => {
+    return async (_, request, context) => {
+      if (category === "admission") {
+        assert.equal(context.organizationId, 1);
+        assert.equal(context.memberId, 4);
+      } else {
+        assert.equal(context, undefined, "plan worker must prepare its own payment");
+      }
       const target = Number(request.params.membershipId);
       calls.push(category + ":" + target);
       if (target === failAt) throw new Error("Final due rejected");
@@ -100,3 +106,31 @@ test("does not skip an outstanding admission fee when collecting plans",async()=
   await assert.rejects(processMemberCheckout(input,f.options),{code:"COMBINED_ADMISSION_BALANCE_CHANGED"});
   assert.equal(f.rows().length,0);
 });
+
+for (const [category, target] of [["membership",20],["program",40]]) {
+  test("real " + category + " worker receives prepared context for its initial database lock", async () => {
+    const f = fixture();
+    const input = req();
+    input.body.items = input.body.items.filter(row => row.category === category && row.target_id === target);
+    input.body.payment_methods[0].amount = input.body.items[0].amount;
+    const connection = await f.options.pool.getConnection();
+    const query = connection.query.bind(connection);
+    let sawWorker = false;
+    const stop = new Error("stop at first payment lock; no database connected");
+    connection.query = async (sql,args) => {
+      if (/WHERE/.test(sql) && new RegExp(category === "membership" ? "FROM member_memberships" : "FROM member_program_assignments").test(sql)) {
+        assert.ok(args.map(Number).includes(1));
+        assert.ok(args.map(Number).includes(target));
+        sawWorker = true;
+        throw stop;
+      }
+      return query(sql,args);
+    };
+    const options = {...f.options, admissionReady:false};
+    delete options.workers;
+    await assert.rejects(processMemberCheckout(input,options), err => err === stop);
+    assert.equal(sawWorker,true);
+    assert.equal(f.registry(),null);
+    assert.deepEqual(f.calls,["rollback"]);
+  });
+}

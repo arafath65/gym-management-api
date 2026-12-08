@@ -1500,9 +1500,11 @@ async function processMemberCheckout(req, {
       for (const [index, line] of input.items.entries()) {
         const child = {...input, targetId: line.targetId, key: checkoutChildKey(input.key, line),
           admissionCents: line.cents, planCents: line.cents};
-        const result = await workers[line.category](
-          connection, componentRequest(req, child, line.amount, methodGroups[index]), child
-        );
+        const childRequest = componentRequest(req, child, line.amount, methodGroups[index]);
+        // Admission expects checkout context. Plan workers must prepare their own request.
+        const result = line.category === "admission"
+          ? await workers.admission(connection, childRequest, child)
+          : await workers[line.category](connection, childRequest);
         const isAdmission = line.category === "admission";
         if (isAdmission ? result.result?.created !== true
                         : result.status !== 201 || result.body?.success !== true || result.body?.idempotent_replay !== false) {
