@@ -77,7 +77,10 @@ function buildMemberReportQuery(report, scope, query, today) {
       SELECT ${basic}, x.end_date AS expired_on,
         ROW_NUMBER() OVER (PARTITION BY m.id ORDER BY x.end_date DESC, x.id DESC) AS position
       ${fromMembers}
-      JOIN member_memberships x ON x.organization_id = m.organization_id AND x.member_id = m.id
+      JOIN member_membership_members cohort_member
+        ON cohort_member.organization_id = m.organization_id AND cohort_member.member_id = m.id
+      JOIN member_memberships x
+        ON x.organization_id = cohort_member.organization_id AND x.id = cohort_member.membership_id
       WHERE ${where.join(" AND ")}
         AND x.status IN ('active', 'expired')
         AND x.end_date >= ? AND x.end_date <= ?
@@ -86,7 +89,9 @@ function buildMemberReportQuery(report, scope, query, today) {
       DATE_FORMAT(c.expired_on, '%Y-%m-%d') AS expired_on,
       CASE WHEN EXISTS (
         SELECT 1 FROM member_memberships n
-        WHERE n.organization_id = ? AND n.member_id = c.id
+        JOIN member_membership_members renewal_member
+          ON renewal_member.organization_id = n.organization_id AND renewal_member.membership_id = n.id
+        WHERE n.organization_id = ? AND renewal_member.member_id = c.id
           AND n.status IN ('active', 'expired', 'paused')
           AND n.start_date <= LEAST(?, DATE_ADD(c.expired_on, INTERVAL 30 DAY))
           AND (n.end_date IS NULL OR n.end_date > c.expired_on)

@@ -81,6 +81,9 @@ test("retention separates follow-up from non-renewal and binds every placeholder
     assert.equal((query.sql.match(/\?/g) || []).length, query.args.length);
     if (name === "retention") {
       assert.match(query.sql, /ROW_NUMBER\(\) OVER \(PARTITION BY m.id/);
+      assert.match(query.sql, /JOIN member_membership_members cohort_member[\s\S]*cohort_member\.member_id = m\.id[\s\S]*x\.id = cohort_member\.membership_id/);
+      assert.match(query.sql, /JOIN member_membership_members renewal_member[\s\S]*renewal_member\.membership_id = n\.id[\s\S]*renewal_member\.member_id = c\.id/);
+      assert.doesNotMatch(query.sql, /\b(?:x|n)\.member_id\b/);
       assert.match(query.sql, /n.end_date IS NULL OR n.end_date > c.expired_on/);
       assert.match(query.sql, /THEN 'follow_up'[\s\S]+ELSE 'not_renewed'/);
     }
