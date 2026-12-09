@@ -34,6 +34,9 @@ router.get(
   getFinancialReport
 );
 
+const { getOperationsReport } = require("../controllers/operationsReportsController");
+router.get("/operations-reports/:report", getOperationsReport);
+
 const { getMemberReport } = require("../controllers/memberReportsController");
 
 router.get(
