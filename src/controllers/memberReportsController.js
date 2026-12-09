@@ -22,6 +22,10 @@ function dateOnly(value) {
   return value;
 }
 
+function includesMemberContact(report) {
+  return report === "directory" || report === "growth";
+}
+
 function buildMemberReportQuery(report, scope, query, today) {
   if (!REPORTS.has(report)) badRequest("Unknown member report.");
   let period = null;
@@ -49,8 +53,12 @@ function buildMemberReportQuery(report, scope, query, today) {
     period = { from, to };
   }
 
+  if (includesMemberContact(report)) {
+    select += ", COALESCE(NULLIF(TRIM(m.phone_primary), ''), m.phone_secondary) AS contact";
+  }
+
   if (report === "directory") {
-    select += ", m.status, COALESCE(NULLIF(TRIM(m.phone_primary), ''), m.phone_secondary) AS contact, m.email";
+    select += ", m.status, m.email";
   } else if (report === "growth") {
     select += ", DATE_FORMAT(m.created_at, '%Y-%m-%d') AS registered_on";
     where.push("m.created_at >= ?", "m.created_at < DATE_ADD(?, INTERVAL 1 DAY)");
@@ -140,7 +148,7 @@ function createMemberReportHandler({ queryDb = (sql, args) => db.query(sql, args
         branch_scope: { type: scope.type, branch_id: scope.branchId, ids: scope.ids },
         period: request.period,
         month: request.month,
-        rows: report === "directory" && !permissions.includes("members.directory_phone.view") ? rows.map((row) => {
+        rows: includesMemberContact(report) && !permissions.includes("members.directory_phone.view") ? rows.map((row) => {
           const digits = String(row.contact || "").replace(/\D/g, "");
           const contact = digits.length > 4
             ? digits.slice(0, 2) + "*".repeat(digits.length - 4) + digits.slice(-2)
