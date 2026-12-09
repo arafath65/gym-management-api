@@ -155,9 +155,9 @@ async function finance(ctx, queryDb) {
   const names = mayView(ctx, "members.view");
   const invoiceAccess = mayView(ctx, invoiceView);
   const sources = [buildSource("program", scope, period, "operations", names, false)];
-  if (invoiceAccess) sources.push(buildSource("program_due", scope, period, "operations", names, false));
+  if (invoiceAccess) sources.push(buildSource("program_due", scope, {}, "operations", names, false));
   const note = "Collections are posted payments by payment date."
-    + (invoiceAccess ? " Outstanding rows show current unpaid balances of issued invoices dated in the selected period, not historical balances." : "");
+    + (invoiceAccess ? " Outstanding rows show current unpaid balances of issued invoices, independent of the selected dates. Their date is the invoice date, not a balance snapshot date." : "");
   // project specific output fields only; buildSource conditionally includes contact
   // in its internal dataset, but no report response returns it.
   const selected = names ? ", member_name, member_code" : "";
@@ -169,7 +169,7 @@ async function finance(ctx, queryDb) {
     "ORDER BY event_date DESC, event_type, record_id DESC LIMIT ?",
   ].join("\n");
   const rows = await readLimited(queryDb, sql, sources.flatMap((s) => s.params));
-  const totals = { Records: rows.length };
+  const totals = { "Collections in period": rows.filter(r => r.event_type === "payment").length, ...(invoiceAccess ? { "Current outstanding invoices": rows.filter(r => r.event_type === "outstanding").length } : {}) };
   const sums = new Map();
   const detail = rows.map((r) => {
     const payment = r.event_type === "payment";

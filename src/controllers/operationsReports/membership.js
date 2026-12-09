@@ -51,27 +51,29 @@ async function overview(ctx, queryDb) {
     JOIN branches b ON b.organization_id = x.organization_id AND b.id = x.branch_id
     ${canSeeMembers ? "LEFT JOIN members m ON m.organization_id = x.organization_id AND m.id = x.primary_member_id" : ""}
     WHERE x.organization_id = ? AND x.branch_id IN (${scoped})
-      AND ((x.start_date <= ? AND (x.end_date IS NULL OR x.end_date >= ?)
+      AND ((x.start_date <= LEAST(?, ?) AND (x.end_date IS NULL OR x.end_date >= ?)
           AND (x.cancelled_on IS NULL OR x.cancelled_on >= ?))
         OR (x.status = 'active' AND x.start_date > ? AND x.start_date <= DATE_ADD(?, INTERVAL 30 DAY)))
   ) v ORDER BY v.expires_on IS NULL, v.expires_on, v.plan, v.id LIMIT ?`, [
     today, today, today, today, today, ctx.organizationId, ...ctx.ids,
-    to, from, from, today, today, ROW_CAP + 1,
+    to, today, from, from, today, today, ROW_CAP + 1,
   ]);
+  const periodRows = rows.filter(r => r.status !== "Scheduled");
   return {
-    rows,
+    rows: rows.map(r => ({ ...r, period_coverage: r.status === "Scheduled" ? "Scheduled (next 30 days)" : "In selected period" })),
     columns: {
-      plan: "Membership Plan", ...(canSeeMembers ? { member: "Primary Member", member_code: "Member Code" } : {}),
+      period_coverage: "Period Coverage", plan: "Membership Plan", ...(canSeeMembers ? { member: "Primary Member", member_code: "Member Code" } : {}),
       branch: "Assignment Branch", starts_on: "Start Date", expires_on: "Expiry Date",
       status: "Status", expiry: "Expiry Watch", cancelled_on: "Cancelled On",
     },
-    groupings: { status: "Membership Status", plan: "Plan Popularity", expiry: "Expiry Watch", branch: "Assignment Branch" },
+    groupings: { period_coverage: "Period Coverage", status: "Membership Status", plan: "Plan Popularity", expiry: "Expiry Watch", branch: "Assignment Branch" },
     totals: {
-      "Assignments": rows.length,
-      "Active": rows.filter(r => r.status === "Active").length,
-      "Upcoming expiry": rows.filter(r => r.expiry === "Upcoming expiry").length,
+      "Assignments in period": periodRows.length,
+      "Active": periodRows.filter(r => r.status === "Active").length,
+      "Upcoming expiry": periodRows.filter(r => r.expiry === "Upcoming expiry").length,
+      "Scheduled (next 30 days)": rows.length - periodRows.length,
     },
-    note: "One row per plan assignment, including group plans. Plan popularity counts assignments, not people. The period selects plans overlapping those dates, plus plans scheduled in the next 30 days. Status and upcoming expiries are evaluated as of the snapshot.",
+    note: "One row per plan assignment, including group plans. Plan popularity counts assignments, not people. Period totals count only started plans overlapping the selected dates. Future starts in the next 30 days are displayed separately and excluded from period totals. Status and upcoming expiries are evaluated as of the snapshot.",
   };
 }
 

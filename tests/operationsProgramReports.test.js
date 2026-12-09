@@ -81,9 +81,12 @@ test("program finance does not query invoices without permission and keeps exact
   assert.match(combined.calls[0].sql, /i\.organization_id = \?[\s\S]+i\.branch_id IN \(\?, \?\)/);
   assert.deepEqual(combined.calls[0].args, [
     9, 3, 5, "2026-11-01", "2026-11-30",
-    9, 3, 5, "2026-11-01", "2026-11-30", 10001,
+    9, 3, 5, 10001,
   ]);
   assert.equal(report.totals["Outstanding (LKR)"], "100.30");
+  assert.equal(report.totals["Collections in period"], 3);
+  assert.equal(report.totals["Current outstanding invoices"], 1);
+  assert.match(report.note, /independent of the selected dates/);
   assert.ok(report.rows.every((row) => !Object.hasOwn(row, "member_contact")));
 });
 

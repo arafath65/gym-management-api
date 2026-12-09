@@ -123,11 +123,11 @@ const searchAttendanceMembers = async (req, res) => {
          DATE_FORMAT(today_attendance.checked_out_at, '%Y-%m-%d %H:%i:%s') AS checked_out_at,
          today_attendance.attendance_status
        FROM members member
-       INNER JOIN member_membership_members participant
+       LEFT JOIN member_membership_members participant
          ON participant.organization_id = member.organization_id
         AND participant.member_id = member.id
         AND participant.status = 'active'
-       INNER JOIN member_memberships membership
+       LEFT JOIN member_memberships membership
          ON membership.organization_id = participant.organization_id
         AND membership.id = participant.membership_id
         AND membership.status = 'active'
@@ -138,7 +138,8 @@ const searchAttendanceMembers = async (req, res) => {
         AND today_attendance.member_id = member.id
         AND today_attendance.attendance_date = ?
        WHERE member.organization_id = ?
-         AND member.status = 'active'
+         AND ((member.status = 'active' AND membership.id IS NOT NULL) OR
+              (today_attendance.attendance_status = 'open' AND today_attendance.checked_out_at IS NULL))
          AND (? = '%%' OR member.full_name LIKE ? OR member.member_code LIKE ?)
        ORDER BY member.full_name ASC, membership.id DESC
        LIMIT 50`,
@@ -154,10 +155,10 @@ const searchAttendanceMembers = async (req, res) => {
           member_id: id,
           member_code: row.member_code,
           member_name: row.full_name,
-          membership_id: Number(row.membership_id),
+          membership_id: row.membership_id == null ? null : Number(row.membership_id),
           plan_name: row.plan_name,
           billing_mode: row.billing_mode || 'standard',
-          membership_fee: String(row.membership_fee),
+          membership_fee: row.membership_fee == null ? null : String(row.membership_fee),
           daily_fee: row.billing_mode === 'attendance' ? String(row.membership_fee) : null,
           currency_code: row.currency_code,
           checked_in_today: Boolean(row.checked_in_today),
@@ -592,9 +593,9 @@ const checkOutMember = async (req, res) => {
       [context.organizationId, memberId]
     );
 
-    if (!memberRows.length || memberRows[0].status !== 'active') {
-      throw new AttendanceError(404, 'ACTIVE_MEMBER_NOT_FOUND',
-        'An active member with this ID was not found.');
+    if (!memberRows.length) {
+      throw new AttendanceError(404, 'MEMBER_NOT_FOUND',
+        'A member with this ID was not found.');
     }
 
     const member = memberRows[0];
@@ -618,6 +619,11 @@ const checkOutMember = async (req, res) => {
     if (attendance.checked_out_at != null || attendance.attendance_status === 'checked_out') {
       throw new AttendanceError(409, 'MEMBER_ALREADY_CHECKED_OUT_TODAY',
         'This member has already checked out today.');
+    }
+
+    if (attendance.attendance_status !== 'open') {
+      throw new AttendanceError(409, 'NO_OPEN_CHECK_IN',
+        'This member has no open check-in record for today.');
     }
 
     await connection.query(

@@ -24,14 +24,18 @@ function capture(rows) {
 
 test("membership overview uses assignment branch, no amounts, and hides members without member access", async () => {
   const r = reports["membership-overview"];
-  const db = capture([{status:"Active", expiry:"Upcoming expiry"}]);
+  const db = capture([{status:"Active", expiry:"Upcoming expiry"}, {status:"Scheduled", starts_on:"2026-12-15"}]);
   const result = await r.load(ctx, db.query);
   assert.match(db.calls[0].sql, /x\.organization_id = \? AND x\.branch_id IN \(\?, \?\)/);
-  assert.match(db.calls[0].sql, /x.start_date <= \?/);
+  assert.match(db.calls[0].sql, /x\.start_date <= LEAST\(\?, \?\)/);
   assert.match(db.calls[0].sql, /x.end_date <= DATE_ADD\(\?, INTERVAL 30 DAY\)/);
   assert.doesNotMatch(db.calls[0].sql, /full_name|price_snapshot/);
   assert.equal(result.columns.member, undefined);
   assert.equal(result.totals["Upcoming expiry"], 1);
+  assert.equal(result.totals["Assignments in period"], 1);
+  assert.equal(result.totals["Scheduled (next 30 days)"], 1);
+  assert.deepEqual(result.rows.map(r => r.period_coverage), ["In selected period", "Scheduled (next 30 days)"]);
+  assert.deepEqual(db.calls[0].args.slice(8, 14), [ctx.to, ctx.today, ctx.from, ctx.from, ctx.today, ctx.today]);
   await r.load({...ctx, permissions:[...ctx.permissions, "members.view"]}, db.query);
   assert.match(db.calls[1].sql, /m\.organization_id = x\.organization_id AND m\.id = x\.primary_member_id/);
 });

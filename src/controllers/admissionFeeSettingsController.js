@@ -60,7 +60,7 @@ const defaultSettings = () => ({
   is_enabled: false,
   default_amount: "0.00",
   currency_code: "LKR",
-  allow_partial_payments: true,
+  allow_partial_payments: false,
   configured: false,
 });
 
@@ -76,8 +76,8 @@ const mapSettings = (row) => {
 
     currency_code: row.currency_code,
 
-    allow_partial_payments:
-      Number(row.allow_partial_payments) === 1,
+    // Keep the compatibility field but never advertise installments.
+    allow_partial_payments: false,
 
     configured: true,
   };
@@ -92,8 +92,7 @@ const loadSettings = async (
     `SELECT
        is_enabled,
        default_amount,
-       currency_code,
-       allow_partial_payments
+       currency_code
      FROM admission_fee_settings
      WHERE organization_id = ?
      LIMIT 1
@@ -172,6 +171,7 @@ const validateSettings = (body) => {
   }
 
   if (
+    body.allow_partial_payments !== undefined &&
     typeof body.allow_partial_payments !== "boolean"
   ) {
     throw new AdmissionSettingsError(
@@ -236,8 +236,8 @@ const validateSettings = (body) => {
     is_enabled: body.is_enabled,
     default_amount: amount,
     currency_code: currency,
-    allow_partial_payments:
-      body.allow_partial_payments,
+    // Older clients may still send this field; the current policy is full-only.
+    allow_partial_payments: false,
   };
 };
 

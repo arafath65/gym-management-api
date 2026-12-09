@@ -107,6 +107,17 @@ test("does not skip an outstanding admission fee when collecting plans",async()=
   assert.equal(f.rows().length,0);
 });
 
+test("admission-only checkout cannot create a partial receipt or operation", async () => {
+  const f = fixture();
+  const input = req();
+  input.body.items = [{ category: "admission", target_id: 10, amount: "50.00" }];
+  input.body.payment_methods[0].amount = "50.00";
+  await assert.rejects(processMemberCheckout(input, f.options), { code: "ADMISSION_PARTIAL_PAYMENT_DISABLED" });
+  assert.equal(f.rows().length, 0);
+  assert.equal(f.registry(), null);
+  assert.deepEqual(f.calls, ["rollback"]);
+});
+
 for (const [category, target] of [["membership",20],["program",40]]) {
   test("real " + category + " worker receives prepared context for its initial database lock", async () => {
     const f = fixture();

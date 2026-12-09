@@ -33,6 +33,10 @@ const {
 } = require("./admissionBillingController");
 
 const {
+  assertPaymentAllowed,
+} = require("../services/admissionPaymentService");
+
+const {
   billingReady,
 } = require("../services/admissionBillingRollout");
 
@@ -1487,10 +1491,10 @@ async function processMemberCheckout(req, {
         if (String(account.invoice_id) !== String(admission.targetId) ||
             account.invoice_status !== "issued" || account.currency_code !== input.currency ||
             account.outstanding_amount == null ||
-            ["legacy_pending", "legacy_review_required"].includes(account.ledger_state) ||
-            moneyToCents(account.outstanding_amount) < admission.cents) {
+            ["legacy_pending", "legacy_review_required"].includes(account.ledger_state)) {
           fail(409, "CHECKOUT_ADMISSION_CHANGED", "Refresh the admission invoice before collecting payment.");
         }
+        assertPaymentAllowed({ outstandingAmount: account.outstanding_amount, paymentAmount: admission.amount });
       }
       await insertOperation(connection, input, "pending");
       return null;

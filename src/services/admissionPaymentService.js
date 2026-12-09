@@ -211,7 +211,6 @@ const validatePaymentRequest = (
 const assertPaymentAllowed = ({
   outstandingAmount,
   paymentAmount,
-  allowPartial,
 }) => {
   const outstanding = moneyToCents(
     outstandingAmount
@@ -238,7 +237,7 @@ const assertPaymentAllowed = ({
     );
   }
 
-  if (!allowPartial && payment !== outstanding) {
+  if (payment !== outstanding) {
     fail(
       409,
       "ADMISSION_PARTIAL_PAYMENT_DISABLED",
@@ -521,27 +520,11 @@ const receiveAdmissionPayment = async (
     );
   }
 
-  const [settingsRows] = await connection.query(
-    `SELECT allow_partial_payments
-     FROM admission_fee_settings
-     WHERE organization_id = ?
-     LIMIT 1`,
-    [organizationId]
-  );
-
-  const allowPartial =
-    settingsRows.length === 0 ||
-    Number(
-      settingsRows[0].allow_partial_payments
-    ) === 1;
-
   assertPaymentAllowed({
     outstandingAmount:
       previousAccount.outstanding_amount,
 
     paymentAmount: input.amount,
-
-    allowPartial,
   });
 
   const transactionDate =

@@ -346,22 +346,20 @@ test("duplicate payment identities fail closed", async () => {
   );
 });
 
-test("full payment is allowed when partial payments are disabled", () => {
+test("full outstanding admission payment is allowed", () => {
   assert.doesNotThrow(
     () => assertPaymentAllowed({
       outstandingAmount: "1500.00",
       paymentAmount: "1500.00",
-      allowPartial: false,
     })
   );
 });
 
-test("partial payment is rejected when disabled", () => {
+test("partial admission payment is always rejected", () => {
   assert.throws(
     () => assertPaymentAllowed({
       outstandingAmount: "1500.00",
       paymentAmount: "500.00",
-      allowPartial: false,
     }),
 
     {
@@ -370,12 +368,13 @@ test("partial payment is rejected when disabled", () => {
   );
 });
 
-test("partial payment is accepted when enabled", () => {
-  assert.doesNotThrow(
+test("a legacy allow-partial flag cannot change the admission policy", () => {
+  assert.throws(
     () => assertPaymentAllowed({
       outstandingAmount: "1500.00",
       paymentAmount: "500.00",
       allowPartial: true,
-    })
+    }),
+    { code: "ADMISSION_PARTIAL_PAYMENT_DISABLED" }
   );
 });

@@ -32,6 +32,24 @@ class PaymentError extends Error {
   }
 }
 
+// Attendance-billed dues may be collected together, but no single daily
+// invoice may be partially settled. Call with locked, oldest-first balances.
+const assertWholeDailyInvoices = (billingMode, amountCents, balances) => {
+  if (billingMode !== 'attendance') return;
+  let remaining = amountCents;
+  for (const balance of balances) {
+    if (remaining === 0n) return;
+    if (remaining < balance) {
+      throw new PaymentError(
+        409,
+        'DAILY_INVOICE_PARTIAL_PAYMENT_DISABLED',
+        'Daily fees must be paid in full. You can pay one or more whole daily invoices, oldest first.'
+      );
+    }
+    remaining -= balance;
+  }
+};
+
 const parsePositiveId = (value) => {
   const id = Number(value);
   return Number.isSafeInteger(id) && id > 0 ? id : null;
@@ -195,7 +213,8 @@ const getMembershipForPayment = async (
     `SELECT
        m.id,
        m.organization_id,
-       m.primary_member_id
+       m.primary_member_id,
+       m.billing_mode_snapshot
      FROM member_memberships m
      WHERE m.organization_id = ?
        AND m.id = ?
@@ -952,6 +971,12 @@ const receiveMemberInvoicePayment = async (req, res) => {
         `Payment exceeds the outstanding balance of ${invoice.currency_code} ${balance.balance_due}.`
       );
     }
+
+    assertWholeDailyInvoices(
+      membership.billing_mode_snapshot,
+      amount.cents,
+      [balance.balanceCents]
+    );
 
     const payer = await getPaymentAuditMember(
       connection,
@@ -1775,6 +1800,12 @@ const executeMembershipPayment = async (
       );
     }
 
+    assertWholeDailyInvoices(
+      membership.billing_mode_snapshot,
+      amount.cents,
+      outstandingInvoices.map(({ balance }) => balance.balanceCents)
+    );
+
     const payer = await getPaymentAuditMember(
       connection,
       context.organizationId,
@@ -2009,6 +2040,7 @@ const receiveMembershipPayment = async (req, res) => {
 };
 
 module.exports = {
+  assertWholeDailyInvoices,
   executeMembershipPayment,
   listMemberInvoicePayments,
   receiveMemberInvoicePayment,
