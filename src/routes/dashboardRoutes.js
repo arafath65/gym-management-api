@@ -34,6 +34,14 @@ router.get(
   getFinancialReport
 );
 
+const { getMemberReport } = require("../controllers/memberReportsController");
+
+router.get(
+  "/member-reports/:report",
+  requireGymPermission("members.view"),
+  getMemberReport
+);
+
 router.put(
   "/membership-target",
   requireGymPermission("dashboard.membership_target.manage"),
