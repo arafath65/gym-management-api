@@ -3,7 +3,7 @@
 const db = require("../config/db");
 const { resolveScope } = require("./financialReportsController");
 
-const REPORTS = new Set(["directory", "growth", "demographics", "birthdays", "retention"]);
+const REPORTS = new Set(["directory", "growth", "demographics", "retention"]);
 const ROW_LIMIT = 10000;
 const sriLankaToday = () => new Date(Date.now() + 330 * 60000).toISOString().slice(0, 10);
 
@@ -23,13 +23,17 @@ function dateOnly(value) {
 }
 
 function includesMemberContact(report) {
-  return report === "directory" || report === "growth";
+  return report === "directory" || report === "growth" || report === "demographics";
 }
 
-function buildMemberReportQuery(report, scope, query, today) {
+function assignmentNames(value) {
+  const names = typeof value === "string" ? JSON.parse(value) : value;
+  return Array.isArray(names) ? [...new Set(names.filter(name => typeof name === "string" && name.trim()).map(name => name.trim()))].sort() : [];
+}
+
+function buildMemberReportQuery(report, scope, query, today, permissions = []) {
   if (!REPORTS.has(report)) badRequest("Unknown member report.");
   let period = null;
-  let month = null;
   const where = [
     "m.organization_id = ?",
     `m.registration_branch_id IN (${scope.ids.map(() => "?").join(", ")})`,
@@ -65,20 +69,27 @@ function buildMemberReportQuery(report, scope, query, today) {
     args.push(period.from, period.to);
     order = "m.created_at DESC, m.id DESC";
   } else if (report === "demographics") {
-    select = `m.id, m.gender,
-      CASE WHEN m.date_of_birth_confirmed = 1 AND m.date_of_birth <= ?
+    select += `, NULLIF(TRIM(m.city), '') AS area, m.gender,
+      CASE WHEN (m.date_of_birth_confirmed = 1 OR m.date_of_birth_source = 'nic_decoded')
+        AND m.date_of_birth >= DATE_SUB(?, INTERVAL 121 YEAR) AND m.date_of_birth <= ?
         THEN TIMESTAMPDIFF(YEAR, m.date_of_birth, ?) ELSE NULL END AS age`;
-    prefix = [today, today];
-    order = "m.id";
-  } else if (report === "birthdays") {
-    month = query.month === undefined ? Number(today.slice(5, 7)) : Number(query.month);
-    if (query.month !== undefined && (typeof query.month !== "string" || !/^(?:[1-9]|1[0-2])$/.test(query.month))) {
-      badRequest("Select a birth month from 1 to 12.");
+    prefix = [today, today, today];
+    if (permissions.includes("member_memberships.view")) {
+      select += `, (SELECT JSON_ARRAYAGG(p.plan_name_snapshot)
+        FROM member_membership_members mm
+        JOIN member_memberships p ON p.organization_id = mm.organization_id AND p.id = mm.membership_id
+        WHERE mm.organization_id = m.organization_id AND mm.member_id = m.id AND mm.status = 'active'
+          AND p.start_date <= ? AND (p.status = 'paused' OR
+            (p.status = 'active' AND (p.end_date IS NULL OR p.end_date > ?)))) AS plan_names`;
+      prefix.push(today, today);
     }
-    where.push("m.date_of_birth_confirmed = 1", "m.date_of_birth <= ?", "MONTH(m.date_of_birth) = ?");
-    args.push(today, month);
-    select += ", DATE_FORMAT(m.date_of_birth, '%m-%d') AS birthday";
-    order = "DAY(m.date_of_birth), m.full_name, m.id";
+    if (permissions.includes("member_programs.view")) {
+      select += `, (SELECT JSON_ARRAYAGG(p.program_name_snapshot)
+        FROM member_program_assignments p
+        WHERE p.organization_id = m.organization_id AND p.member_id = m.id
+          AND p.status IN ('active', 'paused') AND p.start_date <= ?) AS program_names`;
+      prefix.push(today);
+    }
   } else {
     // Count each member once at the latest qualifying expiry in the period.
     const sql = `WITH cohort AS (
@@ -108,14 +119,13 @@ function buildMemberReportQuery(report, scope, query, today) {
       ELSE 'not_renewed' END AS outcome
     FROM cohort c WHERE c.position = 1
     ORDER BY c.expired_on DESC, c.full_name, c.id${limit}`;
-    return { sql, args: [...args, period.from, period.to, scope.organizationId, today, today, ROW_LIMIT + 1], period, month };
+    return { sql, args: [...args, period.from, period.to, scope.organizationId, today, today, ROW_LIMIT + 1], period };
   }
 
   return {
     sql: `SELECT ${select} ${fromMembers} WHERE ${where.join(" AND ")} ORDER BY ${order}${limit}`,
     args: [...prefix, ...args, ROW_LIMIT + 1],
     period,
-    month,
   };
 }
 
@@ -131,7 +141,7 @@ function createMemberReportHandler({ queryDb = (sql, args) => db.query(sql, args
       const scope = resolveScope(req);
       const today = now();
       const report = req.params.report;
-      const request = buildMemberReportQuery(report, scope, req.query, today);
+      const request = buildMemberReportQuery(report, scope, req.query, today, permissions);
       const [rows] = await queryDb(request.sql, request.args);
 
       if (rows.length > ROW_LIMIT) {
@@ -147,14 +157,29 @@ function createMemberReportHandler({ queryDb = (sql, args) => db.query(sql, args
         as_of: today,
         branch_scope: { type: scope.type, branch_id: scope.branchId, ids: scope.ids },
         period: request.period,
-        month: request.month,
-        rows: includesMemberContact(report) && !permissions.includes("members.directory_phone.view") ? rows.map((row) => {
-          const digits = String(row.contact || "").replace(/\D/g, "");
-          const contact = digits.length > 4
-            ? digits.slice(0, 2) + "*".repeat(digits.length - 4) + digits.slice(-2)
-            : "*".repeat(digits.length);
-          return { ...row, contact: contact || null };
-        }) : rows,
+        ...(report === "demographics" ? { member_details_available: true } : {}),
+        rows: rows.map((row) => {
+          const result = { ...row };
+          if (includesMemberContact(report) && !permissions.includes("members.directory_phone.view")) {
+            const digits = String(row.contact || "").replace(/\D/g, "");
+            const contact = digits.length > 4
+              ? digits.slice(0, 2) + "*".repeat(digits.length - 4) + digits.slice(-2)
+              : "*".repeat(digits.length);
+            result.contact = contact || null;
+          }
+          if (report === "demographics") {
+            const labels = [
+              ...(permissions.includes("member_memberships.view") ? assignmentNames(row.plan_names).map(name => `Plan: ${name}`) : []),
+              ...(permissions.includes("member_programs.view") ? assignmentNames(row.program_names).map(name => `Program: ${name}`) : []),
+            ];
+            delete result.plan_names;
+            delete result.program_names;
+            delete result.member_code;
+            delete result.registration_branch;
+            result.membership = labels.join(" | ") || null;
+          }
+          return result;
+        }),
       });
     } catch (error) {
       const status = error.statusCode || error.status;

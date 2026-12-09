@@ -34,9 +34,8 @@ test("member reports restrict queries to authorized registration branches", asyn
   assert.deepEqual(allowed.body.branch_scope.ids, [3, 4]);
   assert.match(allowed.sqlCall.sql, /organization_id = \?[\s\S]+registration_branch_id IN \(\?, \?\)/);
   assert.deepEqual(allowed.sqlCall.args.slice(0, 3), [8, 3, 4]);
-  const branch = await request("birthdays", { branch_id: "4", month: "4" });
+  const branch = await request("demographics", { branch_id: "4" });
   assert.deepEqual(branch.body.branch_scope, { type: "branch", branch_id: 4, ids: [4] });
-  assert.equal(branch.body.month, 4);
 });
 
 test("member access and retention access are checked before querying", async () => {
@@ -49,9 +48,9 @@ test("member access and retention access are checked before querying", async () 
   }
 });
 
-test("invalid dates, months, report IDs and the row cap fail explicitly", async () => {
+test("invalid dates, removed report IDs and the row cap fail explicitly", async () => {
   for (const [report, query] of [
-    ["birthdays", { month: "13" }],
+    ["birthdays", {}],
     ["growth", { from: "2026-02-30", to: "2026-03-01" }],
     ["retention", { from: "2026-12-01", to: "2026-12-10" }],
     ["other", {}],
@@ -63,20 +62,46 @@ test("invalid dates, months, report IDs and the row cap fail explicitly", async 
   assert.equal((await request("directory", {}, { rows: Array(10001).fill({}) })).status, 422);
 });
 
-test("directory masks phones and birthday and age queries require confirmed birth dates", async () => {
-  const directory = await request("directory", {}, { rows: [{ id: 1, contact: "077-123-4567" }] });
-  assert.equal(directory.body.rows[0].contact, "07******67");
+test("demographics uses saved NIC-derived dates or manually confirmed dates", () => {
+  const demo = buildMemberReportQuery("demographics", { organizationId: 8, ids: [3, 4] }, {}, today);
+  assert.match(demo.sql, /m\.date_of_birth_confirmed = 1 OR m\.date_of_birth_source = 'nic_decoded'/);
+  assert.match(demo.sql, /TIMESTAMPDIFF\(YEAR, m\.date_of_birth, \?\) ELSE NULL END AS age/);
+  assert.match(demo.sql, /m\.date_of_birth <= \?/);
+  assert.match(demo.sql, /m\.city/);
+  assert.doesNotMatch(demo.sql, /member_membership_members|member_program_assignments/);
+});
+
+test("demographics scopes and formats current plans and programs by permission", async () => {
+  const rows = [{
+    id: 7, full_name: "Sample Member", age: 34, area: "Sample City",
+    contact: "0771234567", plan_names: ["Monthly", "Monthly"], program_names: '["Strength"]',
+  }];
   const scope = { organizationId: 8, ids: [3, 4] };
-  const birthday = buildMemberReportQuery("birthdays", scope, {}, today);
-  assert.match(birthday.sql, /date_of_birth_confirmed = 1/);
-  assert.match(birthday.sql, /'%m-%d'\) AS birthday/);
-  const demo = buildMemberReportQuery("demographics", scope, {}, today);
-  assert.match(demo.sql, /WHEN m.date_of_birth_confirmed = 1/);
-  assert.doesNotMatch(demo.sql, /full_name|phone_primary|member_code/);
+  const scoped = await request("demographics", { branch_id: "all" }, { rows });
+  assert.equal(scoped.body.member_details_available, true);
+  assert.equal(scoped.body.rows[0].membership, "Plan: Monthly");
+  assert.equal(scoped.body.rows[0].contact, "07******67");
+  assert.ok(!Object.hasOwn(scoped.body.rows[0], "program_names"));
+  assert.match(scoped.sqlCall.sql, /mm\.organization_id = m\.organization_id AND mm\.member_id = m\.id AND mm\.status = 'active'/);
+  assert.doesNotMatch(scoped.sqlCall.sql, /member_program_assignments/);
+  const full = await request("demographics", { branch_id: "4" }, {
+    rows, permissions: [...staff.permissions, "member_programs.view", "members.directory_phone.view"],
+  });
+  assert.equal(full.body.rows[0].membership, "Plan: Monthly | Program: Strength");
+  assert.equal(full.body.rows[0].contact, "0771234567");
+  assert.doesNotMatch(JSON.stringify(full.body), /plan_names|program_names|date_of_birth/);
+  assert.match(full.sqlCall.sql, /p\.organization_id = m\.organization_id AND p\.member_id = m\.id/);
+  assert.equal((full.sqlCall.sql.match(/\?/g) || []).length, full.sqlCall.args.length);
+  const noAccess = await request("demographics", {}, { rows, permissions: ["members.view"] });
+  assert.equal(noAccess.body.rows[0].membership, null);
+  assert.doesNotMatch(noAccess.sqlCall.sql, /member_membership_members|member_program_assignments/);
+  const denied = await request("demographics", { branch_id: "77" }, { rows });
+  assert.equal(denied.status, 403);
+  assert.equal(denied.sqlCall, undefined);
 });
 
 test("retention separates follow-up from non-renewal and binds every placeholder", () => {
-  for (const name of ["directory", "growth", "demographics", "birthdays", "retention"]) {
+  for (const name of ["directory", "growth", "demographics", "retention"]) {
     const query = buildMemberReportQuery(name, { organizationId: 8, ids: [3, 4] }, {}, today);
     assert.equal((query.sql.match(/\?/g) || []).length, query.args.length);
     if (name === "retention") {
@@ -90,7 +115,7 @@ test("retention separates follow-up from non-renewal and binds every placeholder
   }
 });
 
-for (const report of ["directory", "growth"]) {
+for (const report of ["directory", "growth", "demographics"]) {
   test(`${report}: only the member report phone permission reveals full numbers`, async () => {
     const phone = "+94 77 123 4567";
     const rows = [{ id: 7, contact: phone }, { id: 8, contact: null }];
@@ -102,7 +127,7 @@ for (const report of ["directory", "growth"]) {
     const allowed = await request(report, {}, {
       permissions: [...staff.permissions, "members.directory_phone.view"], rows,
     });
-    assert.deepEqual(allowed.body.rows, rows);
+    assert.deepEqual(allowed.body.rows.map(row => row.contact), rows.map(row => row.contact));
     const phoneOnly = await request(report, {}, {
       permissions: ["members.directory_phone.view"], rows,
     });
