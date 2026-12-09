@@ -89,3 +89,26 @@ test("retention separates follow-up from non-renewal and binds every placeholder
     }
   }
 });
+
+test("only the directory phone permission reveals full numbers", async () => {
+  const phone = "+94 77 123 4567";
+  const rows = [{ id: 7, contact: phone }, { id: 8, contact: null }];
+  const restricted = await request("directory", { show_full_phone: "true" }, { rows });
+  assert.equal(restricted.body.rows[0].contact, "94*******67");
+  assert.equal(restricted.body.rows[1].contact, null);
+  assert.ok(!JSON.stringify(restricted.body).includes(phone));
+  const allowed = await request("directory", {}, {
+    permissions: [...staff.permissions, "members.directory_phone.view"], rows,
+  });
+  assert.deepEqual(allowed.body.rows, rows);
+  const phoneOnly = await request("directory", {}, {
+    permissions: ["members.directory_phone.view"], rows,
+  });
+  assert.equal(phoneOnly.status, 403);
+  assert.equal(phoneOnly.sqlCall, undefined);
+  const otherBranch = await request("directory", { branch_id: "77" }, {
+    permissions: [...staff.permissions, "members.directory_phone.view"], rows,
+  });
+  assert.equal(otherBranch.status, 403);
+  assert.equal(otherBranch.sqlCall, undefined);
+});

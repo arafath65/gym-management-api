@@ -40,11 +40,11 @@ const syncGymAdminRolePermissions = async (
     );
   }
 
-  // Retrieve all permissions currently eligible for Gym Admin.
+  // Retrieve all organization-level Gym permissions (never platform permissions).
   const [defaultPermissions] = await connection.query(
     `SELECT id, permission_key
      FROM permissions
-     WHERE permission_scope = 'gym' AND gym_admin_default = 1
+     WHERE permission_scope = 'gym'
      ORDER BY permission_key ASC`
   );
 

@@ -140,7 +140,7 @@ function createMemberReportHandler({ queryDb = (sql, args) => db.query(sql, args
         branch_scope: { type: scope.type, branch_id: scope.branchId, ids: scope.ids },
         period: request.period,
         month: request.month,
-        rows: report === "directory" ? rows.map((row) => {
+        rows: report === "directory" && !permissions.includes("members.directory_phone.view") ? rows.map((row) => {
           const digits = String(row.contact || "").replace(/\D/g, "");
           const contact = digits.length > 4
             ? digits.slice(0, 2) + "*".repeat(digits.length - 4) + digits.slice(-2)
